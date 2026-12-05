@@ -1,4 +1,4 @@
-name: Inspect Large PDF Structure (Cloud)
+name: Inspect Large PDF Structure (Fast Sample)
 
 on:
   workflow_dispatch:
@@ -7,14 +7,14 @@ on:
         description: 'Direct PDF URL or Release Asset URL'
         required: true
       sample_pages:
-        description: 'Comma-separated 1-based pages to export as JPGs'
+        description: 'Comma-separated 1-based pages to export as JPGs + OCR'
         required: false
-        default: '1,2,3,15,25,28,29,30,31,55,56,57,60,100'
+        default: '1,2,3,15,25,27,28,29,30,31,55,56,58,60,100,500,1000,1677'
 
 jobs:
   inspect:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -34,17 +34,21 @@ jobs:
       - name: Install Python deps
         run: pip install -q -r requirements.txt
 
-      - name: Download PDF & inspect headers + sample pages in parallel
+      - name: Download PDF & inspect sample pages (fast)
         env:
-          GH_TOKEN: ${{ github.token }}
+          OMP_THREAD_LIMIT: '1'
         run: |
           mkdir -p inspect_out/sample_pages
-          curl -L --fail -H "Authorization: Bearer $GH_TOKEN" -o input.pdf "${{ github.event.inputs.pdf_url }}" || curl -L --fail -o input.pdf "${{ github.event.inputs.pdf_url }}"
+          curl -L --fail --connect-timeout 20 --max-time 300 -o input.pdf "${{ github.event.inputs.pdf_url }}"
+          ls -lh input.pdf
           python3 - << 'EOF'
           import json, os, subprocess, tempfile
           from concurrent.futures import ProcessPoolExecutor
           import fitz
           from PIL import Image
+          import sys
+          sys.path.insert(0, "engine")
+          from pdf_extractor import find_green_ticks
 
           doc = fitz.open("input.pdf")
           total = len(doc)
@@ -56,43 +60,42 @@ jobs:
               if tok.isdigit() and 1 <= int(tok) <= total:
                   sample_nums.append(int(tok))
 
-          # Render sample full pages
+          tmp_dir = tempfile.mkdtemp()
           for pno in sample_nums:
               page = doc[pno - 1]
               pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
               img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-              img.save(f"inspect_out/sample_pages/page_{pno:04d}.jpg", quality=88)
+              jpg_path = f"inspect_out/sample_pages/page_{pno:04d}.jpg"
+              img.save(jpg_path, quality=88)
 
-          # Export top 26% header crops for ALL pages to disk for fast parallel OCR
-          tmp_dir = tempfile.mkdtemp()
-          for idx in range(total):
-              page = doc[idx]
-              clip = fitz.Rect(0, 0, page.rect.width, page.rect.height * 0.28)
-              pix = page.get_pixmap(matrix=fitz.Matrix(1.8, 1.8), clip=clip, alpha=False)
-              img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-              # Light watermark cleanup via red band
+              ticks = find_green_ticks(img)
               r, _, _ = img.split()
               r = r.point(lambda p: 255 if p > 158 else p)
-              r.save(os.path.join(tmp_dir, f"h_{idx+1:04d}.jpg"), quality=85)
+              clean_path = os.path.join(tmp_dir, f"clean_{pno:04d}.jpg")
+              r.save(clean_path, quality=88)
+
+              # Also save raw image count & text len on page
+              txt_len = len(page.get_text("text").strip())
+              imgs_cnt = len(page.get_images(full=False))
+              print(f"Page {pno}: size={img.size} txt_len={txt_len} imgs={imgs_cnt} green_ticks={len(ticks)}")
+
           doc.close()
 
-          def ocr_header(pno):
-              path = os.path.join(tmp_dir, f"h_{pno:04d}.jpg")
+          def ocr_sample(pno):
+              c_path = os.path.join(tmp_dir, f"clean_{pno:04d}.jpg")
               res = subprocess.run(
-                  ["tesseract", path, "stdout", "-l", "eng", "--psm", "6"],
+                  ["tesseract", c_path, "stdout", "-l", "pan+eng", "--psm", "6"],
                   capture_output=True, text=True,
               )
-              lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-              return pno, lines[:12]
+              return pno, [ln.strip() for ln in res.stdout.splitlines() if ln.strip()][:25]
 
-          headers = {}
+          samples_ocr = {}
           with ProcessPoolExecutor(max_workers=4) as pool:
-              for pno, lines in pool.map(ocr_header, range(1, total + 1)):
-                  headers[str(pno)] = lines
+              for pno, lines in pool.map(ocr_sample, sample_nums):
+                  samples_ocr[str(pno)] = lines
 
-          with open("inspect_out/all_page_headers.json", "w", encoding="utf-8") as f:
-              json.dump({"total_pages": total, "headers": headers}, f, ensure_ascii=False, indent=2)
-          print(f"OCR'd headers for {len(headers)} pages.")
+          with open("inspect_out/samples_ocr.json", "w", encoding="utf-8") as f:
+              json.dump({"total_pages": total, "samples_ocr": samples_ocr}, f, ensure_ascii=False, indent=2)
           EOF
 
       - name: Upload Inspection Artifact
