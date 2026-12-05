@@ -25,7 +25,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
         run: |
-          gh release download inputs-pp2025-part2 --repo razpreetwander/Test-making-factory- --pattern "Punjab_Police_2025_All_Shifts_Part2.pdf" --output input.pdf
+          gh release download inputs-pp2025-part2 --repo razpreetwander/Test-making-factory- --pattern "Punjab_Police_Constable_2025_All_Shifts_Part2.pdf" --output input.pdf
           gh release download inputs-pp2025-part2 --repo razpreetwander/Test-making-factory- --pattern "raw_shifts_v1.zip" --output raw_shifts_v1.zip
           unzip -q raw_shifts_v1.zip -d base_meta
           mkdir -p patch_chunks work_meta
