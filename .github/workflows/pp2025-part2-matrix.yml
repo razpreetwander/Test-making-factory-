@@ -23,6 +23,18 @@ on:
         options:
           - 'true'
           - 'false'
+      part_name:
+        description: 'Part folder name inside ZIP and folderPath (e.g. Part 1 or Part 2)'
+        required: false
+        default: 'Part 2'
+      cloud_folder:
+        description: 'Cloudinary destination folder'
+        required: false
+        default: 'ace_exams_v2/pp2025_part2'
+      zip_name:
+        description: 'Output ZIP filename'
+        required: false
+        default: 'Punjab_Police_2025_Part2_Tests.zip'
 
 jobs:
   plan:
@@ -112,6 +124,7 @@ jobs:
             --end-page "${{ matrix.chunk.end }}" \
             --workers 4 \
             $UP_FLAG \
+            --cloud-folder "${{ github.event.inputs.cloud_folder }}" \
             --out "chunks_out/chunk_${{ matrix.chunk.idx }}.json"
       - uses: actions/upload-artifact@v4
         with:
@@ -191,6 +204,7 @@ jobs:
             --stage format \
             --raw-shifts work_meta/raw_shifts.json \
             --out-root formatted_out \
+            --part-name "${{ github.event.inputs.part_name }}" \
             --shift-start "${{ matrix.batch.start }}" \
             --shift-end "${{ matrix.batch.end }}"
       - uses: actions/upload-artifact@v4
@@ -214,12 +228,13 @@ jobs:
           pattern: pp2025-formatted-${{ github.run_number }}-*
           path: merged_root
           merge-multiple: true
-      - name: Audit, build folder guide, and package Part 2 ZIP
+      - name: Audit, build folder guide, and package ${{ github.event.inputs.part_name }} ZIP
         run: |
           python3 engine/pp2025_tcs_merge.py \
             --stage package \
             --out-root merged_root \
-            --zip-path final_bundle/Punjab_Police_2025_Part2_Tests.zip
+            --part-name "${{ github.event.inputs.part_name }}" \
+            --zip-path "final_bundle/${{ github.event.inputs.zip_name }}"
           ls -lh final_bundle/
       - name: Write Summary
         run: |
@@ -232,7 +247,7 @@ jobs:
               rep = json.load(open(rep_p))
               rev = json.load(open(rev_p)) if os.path.exists(rev_p) else {"total_flagged": 0}
               lines = [
-                  "## Punjab Police 2025 Part 2 Factory Summary",
+                  "## Punjab Police 2025 (${{ github.event.inputs.part_name }}) Factory Summary",
                   f"- **Total Paper Files**: {rep['total_files']}",
                   f"- **Passed Clean**: {rep['passed_files']}",
                   f"- **Total Questions**: {rep['total_questions']}",
@@ -246,6 +261,6 @@ jobs:
           EOF
       - uses: actions/upload-artifact@v4
         with:
-          name: pp2025-part2-final-zip-${{ github.run_number }}
-          path: final_bundle/Punjab_Police_2025_Part2_Tests.zip
+          name: pp2025-final-zip-${{ github.run_number }}
+          path: final_bundle/${{ github.event.inputs.zip_name }}
           retention-days: 30

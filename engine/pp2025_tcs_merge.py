@@ -428,18 +428,18 @@ def _format_paper(raw_cards, title, folder_path, is_paper_2=False):
     return test_json, flagged
 
 
-def stage_format(raw_shifts_path, out_root, shift_start=1, shift_end=999):
+def stage_format(raw_shifts_path, out_root, shift_start=1, shift_end=999, part_name="Part 2"):
     with open(raw_shifts_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     shifts = data.get("shifts", [])
-    part2_root = ensure_dir(os.path.join(out_root, "Part 2"))
+    part_root = ensure_dir(os.path.join(out_root, part_name))
     review_items = []
 
     for sh in shifts:
         s_idx = sh["shift_index"]
         if not (shift_start <= s_idx <= shift_end):
             continue
-        sh_dir = ensure_dir(os.path.join(part2_root, sh["folder_name"]))
+        sh_dir = ensure_dir(os.path.join(part_root, sh["folder_name"]))
         human_label = f"Punjab Police Constable 2025 ({sh['exam_date']} {sh['slot']} {sh['time_tag']})".strip()
 
         for p_num, key, is_p2 in ((1, "paper_1", False), (2, "paper_2", True)):
@@ -447,7 +447,7 @@ def stage_format(raw_shifts_path, out_root, shift_start=1, shift_end=999):
             if not cards:
                 continue
             title = f"{human_label} - Paper {p_num}"
-            fpath = f"Competitive / Government & Competitive Exams / Punjab / Punjab Police / Constable 2025 / Part 2 / {sh['folder_name']}"
+            fpath = f"Competitive / Government & Competitive Exams / Punjab / Punjab Police / Constable 2025 / {part_name} / {sh['folder_name']}"
             t_json, flagged = _format_paper(cards, title, fpath, is_paper_2=is_p2)
             out_file = os.path.join(sh_dir, f"Paper {p_num}.json")
             with open(out_file, "w", encoding="utf-8") as f:
@@ -463,9 +463,8 @@ def stage_format(raw_shifts_path, out_root, shift_start=1, shift_end=999):
         json.dump({"flagged": len(review_items), "items": review_items}, f, indent=2, ensure_ascii=False)
 
 
-def stage_package(out_root, zip_path):
-    part2_root = os.path.join(out_root, "Part 2")
-    # Combine partial needs_review files at out_root (keep Part 2/ strictly 30 shift folders only)
+def stage_package(out_root, zip_path, part_name="Part 2"):
+    # Combine partial needs_review files at out_root (keep <part_name>/ strictly shift folders only)
     all_flagged = []
     for rf in sorted(glob.glob(os.path.join(out_root, "needs_review_s*.json"))):
         with open(rf, "r", encoding="utf-8") as f:
@@ -492,7 +491,7 @@ def stage_package(out_root, zip_path):
                     continue
                 arc_p = os.path.relpath(full_p, out_root)
                 zf.write(full_p, arc_p)
-    print(f"📦 Created final ZIP: {zip_path} ({os.path.getsize(zip_path)} bytes)")
+    print(f"📦 Created final ZIP ({part_name}): {zip_path} ({os.path.getsize(zip_path)} bytes)")
 
 
 if __name__ == "__main__":
@@ -504,6 +503,7 @@ if __name__ == "__main__":
     ap.add_argument("--out-root", default=None)
     ap.add_argument("--shift-start", type=int, default=1)
     ap.add_argument("--shift-end", type=int, default=999)
+    ap.add_argument("--part-name", default="Part 2")
     ap.add_argument("--zip-path", default="Punjab_Police_2025_Part2_Tests.zip")
     args = ap.parse_args()
 
@@ -513,6 +513,6 @@ if __name__ == "__main__":
     if args.stage in ("split", "all"):
         stage_split(args.chunks_dir, args.raw_shifts)
     if args.stage in ("format", "all"):
-        stage_format(args.raw_shifts, out_root, args.shift_start, args.shift_end)
+        stage_format(args.raw_shifts, out_root, args.shift_start, args.shift_end, part_name=args.part_name)
     if args.stage in ("package", "all"):
-        stage_package(out_root, args.zip_path)
+        stage_package(out_root, args.zip_path, part_name=args.part_name)

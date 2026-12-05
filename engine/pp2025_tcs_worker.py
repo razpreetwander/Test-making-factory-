@@ -302,7 +302,7 @@ def _segment_question_cards(img_rgb, mn_img):
     return cards, wide_ys
 
 
-def _process_single_page(doc, pno, tmp_dir, upload_images):
+def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exams_v2/pp2025_part2"):
     page = doc[pno - 1]
     pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
     img_rgb = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
@@ -483,7 +483,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                 q_img_url = upload_bytes(
                     _crop_png_bytes(cleaned_rgb, q_diag_box),
                     filename=f"p{pno}_c{c_idx+1}_q.png",
-                    folder="ace_exams_v2/pp2025_part2",
+                    folder=cloud_folder,
                 )
 
         # Extract 4 Options individually (x: 13.8%..65.8%) with Figure detector + pale-color boost fallback
@@ -501,7 +501,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                         opt_urls[k] = upload_bytes(
                             _crop_png_bytes(cleaned_rgb, o_box),
                             filename=f"p{pno}_c{c_idx+1}_opt{k+1}.png",
-                            folder="ace_exams_v2/pp2025_part2",
+                            folder=cloud_folder,
                         )
                     opts.append(f"Figure {k + 1}")
                     continue
@@ -564,7 +564,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                         opt_urls[k] = upload_bytes(
                             _crop_png_bytes(cleaned_rgb, o_box),
                             filename=f"p{pno}_c{c_idx+1}_opt{k+1}.png",
-                            folder="ace_exams_v2/pp2025_part2",
+                            folder=cloud_folder,
                         )
                     o_txt = f"Figure {k + 1}"
             if not o_txt and any(tok in q_text for tok in ("ਡੰਡੀ", "ਵਿਸ਼ਰਾਮ")):
@@ -606,11 +606,11 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
 
 
 def _worker_page_range(args_tuple):
-    pdf_path, page_nums, tmp_dir, upload_images = args_tuple
+    pdf_path, page_nums, tmp_dir, upload_images, cloud_folder = args_tuple
     doc = fitz.open(pdf_path)
     results = []
     for pno in page_nums:
-        res = _process_single_page(doc, pno, tmp_dir, upload_images)
+        res = _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder=cloud_folder)
         results.append(res)
         if pno % 20 == 0:
             print(f"[Worker] Page {pno}: cards={len(res['cards'])}, events={len(res['events'])}", flush=True)
@@ -626,6 +626,7 @@ def main():
     ap.add_argument("--pages-list", default="")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--upload-images", action="store_true")
+    ap.add_argument("--cloud-folder", default="ace_exams_v2/pp2025_part2")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -645,7 +646,7 @@ def main():
     tmp_dir = tempfile.mkdtemp(prefix="pp2025_geo_")
     n_workers = max(1, min(args.workers, len(all_pages)))
     buckets = [all_pages[i::n_workers] for i in range(n_workers)]
-    tasks = [(args.pdf, b, tmp_dir, args.upload_images) for b in buckets if b]
+    tasks = [(args.pdf, b, tmp_dir, args.upload_images, args.cloud_folder) for b in buckets if b]
 
     all_page_objs = []
     if len(tasks) == 1:
