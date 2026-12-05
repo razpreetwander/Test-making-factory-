@@ -24,7 +24,7 @@ from folder_manager import update_folder_guide
 IDX_TO_LETTER = ["A", "B", "C", "D"]
 
 
-def _clean_date(raw_date):
+def _clean_date(raw_date, exam_year="2025"):
     s = (raw_date or "").strip()
     # Fix common OCR letter-digit swaps inside dates
     s = s.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1")
@@ -33,8 +33,8 @@ def _clean_date(raw_date):
         d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
         if len(y) == 2:
             y = "20" + y
-        if y == "2026":
-            y = "2025"
+        if exam_year and len(y) == 4 and y.startswith("20") and y != str(exam_year):
+            y = str(exam_year)
         return f"{d:02d}-{mo:02d}-{y}"
     return re.sub(r"[^A-Za-z0-9-]+", "-", s).strip("-") or "Unknown-Date"
 
@@ -200,7 +200,7 @@ def patch_raw_shifts(base_raw_shifts, patch_chunks_dir, out_raw_shifts):
         print(f"  {sh['folder_name']}: P1={len(sh['paper_1'])} | P2={len(sh['paper_2'])}")
 
 
-def stage_split(chunks_dir, out_raw_shifts):
+def stage_split(chunks_dir, out_raw_shifts, exam_year="2025"):
     chunk_files = sorted(glob.glob(os.path.join(chunks_dir, "**", "*.json"), recursive=True))
     all_pages = []
     for cf in chunk_files:
@@ -219,7 +219,7 @@ def stage_split(chunks_dir, out_raw_shifts):
 
     def _start_shift(exam_date, exam_shift, page_no):
         nonlocal current_shift, current_paper, current_section
-        d_str = _clean_date(exam_date)
+        d_str = _clean_date(exam_date, exam_year=exam_year)
         slot, time_tag, label = _classify_shift(exam_shift)
         idx = len(shifts) + 1
         folder_name = f"{idx:02d}_{d_str}_{label}"
@@ -444,7 +444,7 @@ def _format_paper(raw_cards, title, folder_path, is_paper_2=False):
     return test_json, flagged
 
 
-def stage_format(raw_shifts_path, out_root, shift_start=1, shift_end=999, part_name="Part 2"):
+def stage_format(raw_shifts_path, out_root, shift_start=1, shift_end=999, part_name="Part 2", exam_year="2025"):
     with open(raw_shifts_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     shifts = data.get("shifts", [])
@@ -456,14 +456,14 @@ def stage_format(raw_shifts_path, out_root, shift_start=1, shift_end=999, part_n
         if not (shift_start <= s_idx <= shift_end):
             continue
         sh_dir = ensure_dir(os.path.join(part_root, sh["folder_name"]))
-        human_label = f"Punjab Police Constable 2025 ({sh['exam_date']} {sh['slot']} {sh['time_tag']})".strip()
+        human_label = f"Punjab Police Constable {exam_year} ({sh['exam_date']} {sh['slot']} {sh['time_tag']})".strip()
 
         for p_num, key, is_p2 in ((1, "paper_1", False), (2, "paper_2", True)):
             cards = sh.get(key, [])
             if not cards:
                 continue
             title = f"{human_label} - Paper {p_num}"
-            fpath = f"Competitive / Government & Competitive Exams / Punjab / Punjab Police / Constable 2025 / {part_name} / {sh['folder_name']}"
+            fpath = f"Competitive / Government & Competitive Exams / Punjab / Punjab Police / Constable {exam_year} / {part_name} / {sh['folder_name']}"
             t_json, flagged = _format_paper(cards, title, fpath, is_paper_2=is_p2)
             out_file = os.path.join(sh_dir, f"Paper {p_num}.json")
             with open(out_file, "w", encoding="utf-8") as f:
@@ -520,6 +520,7 @@ if __name__ == "__main__":
     ap.add_argument("--shift-start", type=int, default=1)
     ap.add_argument("--shift-end", type=int, default=999)
     ap.add_argument("--part-name", default="Part 2")
+    ap.add_argument("--exam-year", default="2025")
     ap.add_argument("--zip-path", default="Punjab_Police_2025_Part2_Tests.zip")
     args = ap.parse_args()
 
@@ -527,8 +528,8 @@ if __name__ == "__main__":
     if args.stage == "repatch":
         patch_raw_shifts(args.base_raw_shifts, args.chunks_dir, args.raw_shifts)
     if args.stage in ("split", "all"):
-        stage_split(args.chunks_dir, args.raw_shifts)
+        stage_split(args.chunks_dir, args.raw_shifts, exam_year=args.exam_year)
     if args.stage in ("format", "all"):
-        stage_format(args.raw_shifts, out_root, args.shift_start, args.shift_end, part_name=args.part_name)
+        stage_format(args.raw_shifts, out_root, args.shift_start, args.shift_end, part_name=args.part_name, exam_year=args.exam_year)
     if args.stage in ("package", "all"):
         stage_package(out_root, args.zip_path, part_name=args.part_name)

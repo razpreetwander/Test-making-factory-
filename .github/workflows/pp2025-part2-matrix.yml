@@ -27,6 +27,10 @@ on:
         description: 'Part folder name inside ZIP and folderPath (e.g. Part 1 or Part 2)'
         required: false
         default: 'Part 2'
+      exam_year:
+        description: 'Exam year label (e.g. 2024 or 2025)'
+        required: false
+        default: '2025'
       cloud_folder:
         description: 'Cloudinary destination folder'
         required: false
@@ -65,9 +69,9 @@ jobs:
           total = len(doc)
           doc.close()
           if "${{ github.event.inputs.test_shift1_only }}" == "true":
-              chunks = [{"idx": 0, "start": 1, "end": min(58, total)}]
+              chunks = [{"idx": 0, "start": 1, "end": min(60, total)}]
           else:
-              n_jobs = 12
+              n_jobs = 15
               step = math.ceil(total / n_jobs)
               chunks = []
               for i in range(n_jobs):
@@ -151,13 +155,13 @@ jobs:
       - id: mk_batches
         run: |
           mkdir -p work_meta
-          python3 engine/pp2025_tcs_merge.py --stage split --chunks-dir all_chunks --raw-shifts work_meta/raw_shifts.json
+          python3 engine/pp2025_tcs_merge.py --stage split --chunks-dir all_chunks --raw-shifts work_meta/raw_shifts.json --exam-year "${{ github.event.inputs.exam_year }}"
           python3 - << 'EOF'
           import json, math, os
           with open("work_meta/raw_shifts.json") as f:
               d = json.load(f)
           n = d["total_shifts"]
-          n_workers = 1 if n <= 5 else 6
+          n_workers = 1 if n <= 5 else 8
           step = math.ceil(n / n_workers)
           batches = []
           for i in range(n_workers):
@@ -205,6 +209,7 @@ jobs:
             --raw-shifts work_meta/raw_shifts.json \
             --out-root formatted_out \
             --part-name "${{ github.event.inputs.part_name }}" \
+            --exam-year "${{ github.event.inputs.exam_year }}" \
             --shift-start "${{ matrix.batch.start }}" \
             --shift-end "${{ matrix.batch.end }}"
       - uses: actions/upload-artifact@v4
@@ -247,7 +252,7 @@ jobs:
               rep = json.load(open(rep_p))
               rev = json.load(open(rev_p)) if os.path.exists(rev_p) else {"total_flagged": 0}
               lines = [
-                  "## Punjab Police 2025 (${{ github.event.inputs.part_name }}) Factory Summary",
+                  "## Punjab Police ${{ github.event.inputs.exam_year }} (${{ github.event.inputs.part_name }}) Factory Summary",
                   f"- **Total Paper Files**: {rep['total_files']}",
                   f"- **Passed Clean**: {rep['passed_files']}",
                   f"- **Total Questions**: {rep['total_questions']}",
