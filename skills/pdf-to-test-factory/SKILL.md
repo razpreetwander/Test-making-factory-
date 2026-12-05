@@ -32,7 +32,7 @@ To save phone battery and run full Tesseract (`pan+eng`, `eng`, `hin+eng`) + Pop
 ## Stage 3: Enforce Quality & Grouping Rules
 1. **Shift-Wise / Exam-Wise Grouping**: Group by detected Shift / Exam + Year when present (`shift_wise` / `exam_wise`), or clean `chunk` sets (`Set 01`, `Set 02`, ...) for flat question banks.
 2. **Minimum 10 Questions Rule**: If any individual shift/exam paper has **fewer than 10 questions (`< 10`)**, merge it into a `Combined Papers` test in that category so every output test has `>= 10` questions (unless total PDF questions `< 10`).
-3. **Zero Cloudinary Uploads**: Keep `imageUrl: ""`, `optionImages: ["", "", "", ""]`, `explanationImageUrl: ""` unless explicitly requested.
+3. **Cloudinary Diagram Hosting (`auto` / `none`)**: Keep `imageUrl: ""`, `optionImages: []`, `explanationImageUrl: ""` for text-only questions; when real non-watermark diagrams/figures exist in a PDF, upload them to Cloudinary via `CLOUDINARY_URL` (`imageUrl` / `optionImages`).
 
 ## Stage 4: Zero-Error Automated Audit
 Run before reporting completion:

@@ -204,6 +204,7 @@ def cmd_submit(args):
                 "languages": args.languages,
                 "ocr_lang": args.ocr_lang,
                 "test_type": args.test_type,
+                "upload_images": args.upload_images,
                 "commit_outputs": "true" if args.commit_outputs else "false",
             },
         },
@@ -238,6 +239,7 @@ def cmd_dispatch_url(args):
                 "languages": args.languages,
                 "ocr_lang": args.ocr_lang,
                 "test_type": args.test_type,
+                "upload_images": args.upload_images,
                 "commit_outputs": "true" if args.commit_outputs else "false",
             },
         },
@@ -274,6 +276,18 @@ def cmd_download(args):
     download_run_artifacts(repo, int(run_id), token, args.out_dir or get_final_json_dir())
 
 
+def _add_job_options(parser):
+    parser.add_argument("--mode", default="auto", choices=["auto", "shift_wise", "exam_wise", "chunk", "single"])
+    parser.add_argument("--chunk-size", type=int, default=50)
+    parser.add_argument("--min-questions", type=int, default=10)
+    parser.add_argument("--languages", default="pa+en")
+    parser.add_argument("--ocr-lang", default="auto")
+    parser.add_argument("--test-type", default="Previous Year Paper")
+    parser.add_argument("--upload-images", default="auto", choices=["auto", "none"])
+    parser.add_argument("--no-commit-outputs", dest="commit_outputs", action="store_false")
+    parser.add_argument("--wait", action="store_true")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Run PDF-to-Test Factory on GitHub Actions cloud compute")
     ap.add_argument("--repo", default=None)
@@ -281,26 +295,12 @@ if __name__ == "__main__":
 
     p_sub = sub.add_parser("submit", help="Upload local PDF to inbox_pdfs/ and trigger GitHub Actions")
     p_sub.add_argument("pdf")
-    p_sub.add_argument("--mode", default="auto", choices=["auto", "shift_wise", "exam_wise", "chunk", "single"])
-    p_sub.add_argument("--chunk-size", type=int, default=50)
-    p_sub.add_argument("--min-questions", type=int, default=10)
-    p_sub.add_argument("--languages", default="pa+en")
-    p_sub.add_argument("--ocr-lang", default="auto")
-    p_sub.add_argument("--test-type", default="Previous Year Paper")
-    p_sub.add_argument("--no-commit-outputs", dest="commit_outputs", action="store_false")
-    p_sub.add_argument("--wait", action="store_true")
+    _add_job_options(p_sub)
     p_sub.set_defaults(func=cmd_submit)
 
     p_url = sub.add_parser("dispatch-url", help="Process a remote PDF URL directly on GitHub Actions")
     p_url.add_argument("pdf_url")
-    p_url.add_argument("--mode", default="auto", choices=["auto", "shift_wise", "exam_wise", "chunk", "single"])
-    p_url.add_argument("--chunk-size", type=int, default=50)
-    p_url.add_argument("--min-questions", type=int, default=10)
-    p_url.add_argument("--languages", default="pa+en")
-    p_url.add_argument("--ocr-lang", default="auto")
-    p_url.add_argument("--test-type", default="Previous Year Paper")
-    p_url.add_argument("--no-commit-outputs", dest="commit_outputs", action="store_false")
-    p_url.add_argument("--wait", action="store_true")
+    _add_job_options(p_url)
     p_url.set_defaults(func=cmd_dispatch_url)
 
     p_st = sub.add_parser("status", help="Show recent GitHub Actions runs")

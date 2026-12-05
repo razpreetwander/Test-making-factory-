@@ -106,33 +106,70 @@ def _store_cache(text_clean, translated, target_lang, source_lang):
 def _google_translate_batch(c_items, target_lang, source_lang):
     delimiter = "\n@@@\n"
     bundle = delimiter.join(c_items)
-    url = (
-        f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex"
-        f"&sl={source_lang}&tl={target_lang}&q=" + urllib.parse.quote(bundle[:3500])
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        if isinstance(data, list) and data and data[0]:
-            raw_joined = str(data[0])
-            if isinstance(data[0], list):
-                raw_joined = "".join(str(part[0]) for part in data[0] if isinstance(part, list) and part)
+
+    # 1. clients5 batch endpoint
+    try:
+        url = (
+            f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex"
+            f"&sl={source_lang}&tl={target_lang}&q=" + urllib.parse.quote(bundle[:3500])
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, list) and data and data[0]:
+                raw_joined = str(data[0])
+                if isinstance(data[0], list):
+                    raw_joined = "".join(str(part[0]) for part in data[0] if isinstance(part, list) and part)
+                parts = [p.strip() for p in re.split(r"\s*@@@\s*", raw_joined)]
+                if len(parts) == len(c_items):
+                    return parts
+    except Exception:
+        pass
+
+    # 2. translate.googleapis.com batch endpoint
+    try:
+        fb_url = (
+            f"https://translate.googleapis.com/translate_a/single?client=gtx"
+            f"&sl={source_lang}&tl={target_lang}&dt=t&q=" + urllib.parse.quote(bundle[:3500])
+        )
+        fb_req = urllib.request.Request(fb_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(fb_req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            raw_joined = "".join(seg[0] for seg in (payload[0] or []) if seg and seg[0])
             parts = [p.strip() for p in re.split(r"\s*@@@\s*", raw_joined)]
             if len(parts) == len(c_items):
                 return parts
+    except Exception:
+        pass
 
-    # Fallback: single-item endpoint (translate.googleapis.com) if delimiter count drifted
+    # 3. Per-item MyMemory fallback (handles HTTP 429 on Google endpoints)
+    src_pair = "en" if source_lang == "auto" else source_lang
     out = []
+    any_ok = False
     for item in c_items:
-        fb_url = (
-            f"https://translate.googleapis.com/translate_a/single?client=gtx"
-            f"&sl={source_lang}&tl={target_lang}&dt=t&q=" + urllib.parse.quote(item[:2500])
-        )
-        fb_req = urllib.request.Request(fb_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(fb_req, timeout=12) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-            translated = "".join(seg[0] for seg in (payload[0] or []) if seg and seg[0])
-            out.append(translated.strip() or item)
+        if len(item) > 480:
+            out.append(item)
+            continue
+        try:
+            mm_url = (
+                f"https://api.mymemory.translated.net/get?q="
+                + urllib.parse.quote(item)
+                + f"&langpair={src_pair}|{target_lang}"
+            )
+            mm_req = urllib.request.Request(mm_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(mm_req, timeout=12) as resp:
+                mm_data = json.loads(resp.read().decode("utf-8"))
+                t_txt = (mm_data.get("responseData") or {}).get("translatedText", "").strip()
+                if mm_data.get("responseStatus") == 200 and t_txt and t_txt.upper() != "QUERY LENGTH LIMIT EXCEEDED":
+                    out.append(t_txt)
+                    any_ok = True
+                    continue
+        except Exception:
+            pass
+        out.append(item)
+
+    if not any_ok:
+        raise RuntimeError("All translation endpoints failed or rate-limited")
     return out
 
 

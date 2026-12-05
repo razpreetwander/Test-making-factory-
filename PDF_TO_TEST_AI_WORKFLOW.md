@@ -11,7 +11,7 @@ Jab bhi user koi PDF ya Telegram test de, AntiGem AI ko niche diye gaye rules au
   - English Language / Grammar Section: Sirf **English (`en`)**.
   - Punjabi Grammar Section: Sirf **Punjabi (`pa`)**.
 - **Minimum 10 Questions Rule**: Agar kisi shift/exam paper me 9 ya usse kam questions hain, to uska alag chhota test na banayein — usse usi category ke `Combined Papers` ya main test me merge karein.
-- **Zero Cloudinary**: Text-only PDFs ke liye `imageUrl: ""` aur `optionImages: ["","","",""]` rakhein.
+- **Images & Cloudinary**: Text-only questions ke liye `imageUrl: ""` aur `optionImages: []` rakhein; agar PDF me real figures/diagrams hon to `CLOUDINARY_URL` secret ke through auto-upload karke `imageUrl`/`optionImages` me host karein.
 
 ## 2. Skills & Tools Used
 1. `skills/pdf-to-test-factory/SKILL.md` — 5-Stage Cloud/Local Extraction + Parallel AI Verification + Zero-Error Audit.

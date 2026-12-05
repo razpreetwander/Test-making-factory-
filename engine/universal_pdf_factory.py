@@ -16,11 +16,14 @@ import re
 import subprocess
 import sys
 
+from concurrent.futures import ThreadPoolExecutor
+
 KIT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(KIT_ROOT, "engine"))
 
 from paths import DATA_DIR, ensure_dir, get_final_json_dir
 from pdf_extractor import extract_pdf_pages
+from cloudinary_uploader import is_configured as cloud_ready, upload_bytes
 from punjabi_translator import (
     has_devanagari,
     is_english_section,
@@ -38,11 +41,11 @@ LETTER_TO_IDX = {"A": 0, "B": 1, "C": 2, "D": 3, "1": 0, "2": 1, "3": 2, "4": 3}
 IDX_TO_LETTER = ["A", "B", "C", "D"]
 
 SECTION_KEYWORDS = [
-    ("English Language", ("english language", "english comprehension", "english grammar", "general english", "english")),
-    ("Punjabi Language & Grammar", ("punjabi grammar", "punjabi language", "ਪੰਜਾਬੀ ਵਿਆਕਰਣ", "ਪੰਜਾਬੀ ਭਾਸ਼ਾ")),
+    ("English Language", ("english language", "english language skills", "english comprehension", "english grammar", "general english", "english")),
+    ("Punjabi Language & Grammar", ("punjabi grammar", "punjabi language", "punjabi language skills", "ਪੰਜਾਬੀ ਵਿਆਕਰਣ", "ਪੰਜਾਬੀ ਭਾਸ਼ਾ")),
     ("Punjab General Knowledge", ("punjab gk", "punjab general knowledge", "punjab history", "punjab geography")),
     ("General Intelligence & Reasoning", ("reasoning", "general intelligence", "mental ability", "logical reasoning")),
-    ("Quantitative Aptitude", ("quantitative aptitude", "mathematics", "maths", "numerical ability", "arithmetic")),
+    ("Quantitative Aptitude", ("quantitative aptitude", "mathematics", "maths", "numerical ability", "numerical skills", "arithmetic")),
     ("Computer Knowledge", ("computer", "information technology", "it knowledge", "digital literacy")),
     ("General Science", ("general science", "physics", "chemistry", "biology", "science & tech")),
     ("General Awareness", ("general awareness", "general knowledge", "general studies", "static gk", "current affairs", "polity", "history", "geography", "economy")),
@@ -56,9 +59,9 @@ EXAM_TAG_RE = re.compile(
 SHIFT_HEADER_RE = re.compile(
     r"(?:shift\s*[-:]?\s*(?:[1-4]|I{1,3}|IV|morning|afternoon|evening|first|second|third)"
     r"|(?:1st|2nd|3rd|4th)\s+shift"
-    r"|exam\s+date\s*[:\-]\s*\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4}"
+    r"|(?:exam|test)\s+date\s*[:\-]?\s*\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4}"
     r"|(?:tier|paper|set)\s*[-:]?\s*[I1-9]+.*?(?:\d{4}|shift)"
-    r"|^(?:Punjab\s+Police|PSSSB|PPSC|SSC|RRB)[^\n]{4,70}(?:20\d{2}|Shift|Paper|Exam))",
+    r"|^(?:Punjab\s+Police|PSSSB|PPSC|SSC|RRB)[^\n]{4,70}(?:20\d{2}|Shift|Paper|Exam|Cadre))",
     re.I,
 )
 
@@ -98,15 +101,16 @@ def _detect_shift_or_exam(line, current_group):
 
 
 def _extract_inline_options(text):
-    """Split same-line options like '(a) Foo (b) Bar (c) Baz (d) Qux'."""
+    """Split same-line options like '(a) Foo (b) Bar (c) Baz (d) Qux' or '1. A 2. B 3. C 4. D'."""
     patterns = [
-        r"(?:^|\s)\(([a-dA-D])\)\s*",
-        r"(?:^|\s)\(([1-4])\)\s*",
-        r"(?:^|\s)([A-D])[\.\)]\s+",
+        (r"(?:^|\s)\(([a-dA-D])\)\s*", 2),
+        (r"(?:^|\s)\(([1-4])\)\s*", 2),
+        (r"(?:^|\s)([A-D])[\.\)]\s+", 2),
+        (r"(?:^|\s)([1-4])[\.\)]\s+", 3),
     ]
-    for pat in patterns:
+    for pat, min_hits in patterns:
         matches = list(re.finditer(pat, text))
-        if len(matches) >= 2:
+        if len(matches) >= min_hits:
             labels = [m.group(1).upper() for m in matches]
             expected_sets = (["A", "B", "C", "D"], ["1", "2", "3", "4"])
             if any(labels == exp[:len(labels)] for exp in expected_sets):
@@ -117,7 +121,7 @@ def _extract_inline_options(text):
                     val = text[m.end():end].strip()
                     if val:
                         opts.append(val)
-                if len(opts) >= 2:
+                if len(opts) >= min_hits:
                     return prefix, opts
     return None, None
 
@@ -232,13 +236,18 @@ def parse_pages_to_questions(pages_data):
             continue
 
         # Detect exam/shift header lines
-        if re.match(r"^(?:Exam\s+Date|Test\s+Date)\s*[:\-]", line, re.I):
-            pending_exam_date = re.sub(r"^(?:Exam\s+Date|Test\s+Date)\s*[:\-]\s*", "", line, flags=re.I).strip()
+        if re.match(r"^(?:Exam\s+Date|Test\s+Date)\s*[:\-]?\s*\S+", line, re.I):
+            pending_exam_date = re.sub(r"^(?:Exam\s+Date|Test\s+Date)\s*[:\-]?\s*", "", line, flags=re.I).strip()
             continue
-        if re.match(r"^(?:Exam\s+Time|Shift)\s*[:\-]", line, re.I):
-            shift_part = line.strip()
+        if re.match(r"^(?:Exam\s+Time|Test\s+Time|Shift)\s*[:\-]?\s*\S+", line, re.I):
+            shift_part = re.sub(r"^(?:Exam\s+Time|Test\s+Time)\s*[:\-]?\s*", "", line, flags=re.I).strip()
             current_group = f"{pending_exam_date} {shift_part}".strip() if pending_exam_date else shift_part
             pending_exam_date = None
+            continue
+        if re.match(r"^Subject\s*[:\-]\s*(.+)$", line, re.I) and len(line) < 95:
+            subj = re.sub(r"^Subject\s*[:\-]\s*", "", line, flags=re.I).strip()
+            if subj and not current_group:
+                current_group = subj
             continue
         grp_hit = _detect_shift_or_exam(line, current_group)
         if grp_hit and not re.match(r"^(?:Q\.?\s*\d+|\d+[\.\)])", line):
@@ -292,14 +301,16 @@ def parse_pages_to_questions(pages_data):
                         current_q["option_ys"].append(item["top"])
                 continue
 
-            m_opt = re.match(r"^(?:[X✓✔✗x_#«<¢&£\|\-\s]*)?\(?([a-dA-D])\)[\.\:\-\s]*(.+)$", left_line)
+            m_opt = re.match(r"^(?:[X✓✔✗x_#«<¢&£\|\-\s]*)?\(([a-dA-D])\)[\.\:\-\s]*(.+)$", left_line)
             if not m_opt:
                 m_opt = re.match(r"^(?:[X✓✔✗x_#«<¢&£\|\-\s]*)?([a-dA-D])[\.\)]\s+(.+)$", left_line)
             if not m_opt:
-                m_opt = re.match(r"^(?:[X✓✔✗x_#«<¢&£\|\-\s]*)?\(?([1-4])\)[\.\-\:\s]*(.+)$", left_line)
-                # Guard: if 4 options already collected, numbered line starts the next question
-                if m_opt and len(current_q["options"]) >= 4:
-                    m_opt = None
+                m_opt = re.match(r"^(?:[X✓✔✗x_#«<¢&£\|\-\s]*)?\(([1-4])\)[\.\-\:\s]*(.+)$", left_line)
+            if not m_opt:
+                m_opt = re.match(r"^(?:[X✓✔✗x_#«<¢&£\|\-\s]*)?([1-4])[\.\-\)]\s+(.+)$", left_line)
+            # Guard: if 4 options already collected, numbered line starts the next question
+            if m_opt and len(current_q["options"]) >= 4:
+                m_opt = None
 
         # Question header matching
         m_q = re.match(r"^(?:[^\w\u0A00-\u0A7F]*(?:Q\.?\s*(?:No\.?)?|Ques\.?|Question|ਪ੍ਰਸ਼ਨ|प्रश्न|[Q&]))[\.\s,:]*(\d{1,4})\b[\.\)\:\-\s]*(.*)$", line, re.I)
@@ -330,6 +341,7 @@ def parse_pages_to_questions(pages_data):
 
             current_q = {
                 "page": item["page"],
+                "q_top": item["top"],
                 "q_num": q_num,
                 "q_text": q_txt,
                 "options": opts,
@@ -339,6 +351,8 @@ def parse_pages_to_questions(pages_data):
                 "explanation": "",
                 "section": current_section,
                 "sub_exam": current_group,
+                "_raw_q_figs": [],
+                "_raw_opt_figs": [],
             }
             in_options = bool(opts)
             in_explanation = False
@@ -368,6 +382,31 @@ def parse_pages_to_questions(pages_data):
                     current_q["options"][-1] = (current_q["options"][-1] + " " + left_line).strip()
 
     _finalize_current()
+
+    # Map extracted PDF figures by page and vertical position onto questions/options
+    figs_by_page = {pg["page"]: pg.get("figures", []) for pg in pages_data if pg.get("figures")}
+    if figs_by_page and questions:
+        qs_by_page = {}
+        for q in questions:
+            qs_by_page.setdefault(q["page"], []).append(q)
+        for p_num, figs in figs_by_page.items():
+            p_qs = qs_by_page.get(p_num, [])
+            if not p_qs:
+                continue
+            for fig in figs:
+                fy = fig["y0"]
+                owner = p_qs[0]
+                for i, q in enumerate(p_qs):
+                    next_y = p_qs[i + 1]["q_top"] if i + 1 < len(p_qs) else 999999
+                    if q["q_top"] - 15 <= fy < next_y - 5:
+                        owner = q
+                        break
+                first_opt_y = owner["option_ys"][0] if owner.get("option_ys") else 999999
+                if fy >= first_opt_y - 8 and len(owner["_raw_opt_figs"]) < 4:
+                    owner["_raw_opt_figs"].append(fig)
+                elif not owner["_raw_q_figs"]:
+                    owner["_raw_q_figs"].append(fig)
+
     return questions
 
 
@@ -570,6 +609,14 @@ def _translate_and_format_questions(raw_qs, languages_mode, pos_marks, neg_marks
             if any(has_devanagari(o) for o in opts_pa):
                 opts_pa = translate_bundle(opts_en, target_lang="pa", source_lang="en")
 
+            if q_pa == q_en and len(re.findall(r"[A-Za-z]", q_en)) >= 15 and not re.search(r"[\u0A00-\u0A7F]", q_pa):
+                flagged.append({
+                    "questionNumber": num,
+                    "page": item.get("page"),
+                    "reason": "untranslated_punjabi_fallback",
+                    "q_text": q_orig[:160],
+                })
+
             q_final = f"{q_pa} / {q_en}" if q_pa != q_en else q_en
             opts_final = [f"{pa} / {en}" if pa != en else en for pa, en in zip(opts_pa, opts_en)]
             expl_final = f"{expl_pa} / {expl_en}".strip(" /") if (expl_pa and expl_en and expl_pa != expl_en) else (expl_en or expl_pa)
@@ -611,12 +658,63 @@ def _translate_and_format_questions(raw_qs, languages_mode, pos_marks, neg_marks
             "subject": sec,
             "positiveMarks": pos_marks,
             "negativeMarks": neg_marks,
-            "imageUrl": "",
-            "optionImages": ["", "", "", ""],
-            "explanationImageUrl": "",
+            "imageUrl": item.get("imageUrl", ""),
+            "optionImages": item.get("optionImages", []),
+            "explanationImageUrl": item.get("explanationImageUrl", ""),
         })
 
     return formatted, flagged
+
+
+def _upload_question_figures(raw_questions, folder_slug, upload_mode="auto"):
+    """Upload genuine extracted question/option figures to Cloudinary in parallel."""
+    if upload_mode == "none" or not cloud_ready():
+        return 0
+
+    jobs = []
+    for q_idx, q in enumerate(raw_questions):
+        q_figs = q.get("_raw_q_figs") or []
+        opt_figs = q.get("_raw_opt_figs") or []
+        if q_figs:
+            jobs.append((q_idx, "q", 0, q_figs[0]))
+        if opt_figs:
+            for oi, fig in enumerate(opt_figs[:4]):
+                jobs.append((q_idx, "opt", oi, fig))
+
+    if not jobs:
+        return 0
+
+    print(f"☁️ Uploading {len(jobs)} extracted diagram(s) to Cloudinary...", flush=True)
+    uploaded_count = 0
+
+    def _do_upload(job):
+        q_idx, kind, oi, fig = job
+        ext = fig.get("ext", "png")
+        fname = f"{folder_slug}_q{q_idx+1}_{kind}{oi}.{ext}"
+        url = upload_bytes(fig["bytes"], filename=fname, folder=f"ace_exams_v2/{folder_slug}")
+        return q_idx, kind, oi, url
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for q_idx, kind, oi, url in pool.map(_do_upload, jobs):
+            if not url:
+                continue
+            uploaded_count += 1
+            if kind == "q":
+                raw_questions[q_idx]["imageUrl"] = url
+            elif kind == "opt":
+                cur = raw_questions[q_idx].setdefault("optionImages", ["", "", "", ""])
+                while len(cur) < 4:
+                    cur.append("")
+                cur[oi] = url
+
+    # Normalize optionImages: [] if all empty
+    for q in raw_questions:
+        o_imgs = q.get("optionImages")
+        if o_imgs and not any(o_imgs):
+            q["optionImages"] = []
+
+    print(f"✅ Hosted {uploaded_count}/{len(jobs)} diagram(s) on Cloudinary.", flush=True)
+    return uploaded_count
 
 
 def run_factory(args):
@@ -642,6 +740,7 @@ def run_factory(args):
         ocr_lang=args.ocr_lang,
         force_ocr=args.force_ocr,
         max_pages=args.max_pages,
+        extract_figures=(args.upload_images != "none"),
     )
     print(f"📊 Extraction summary: {extract_stats}")
 
@@ -650,6 +749,8 @@ def run_factory(args):
     if not raw_questions:
         print("⚠️ Zero questions could be parsed from PDF.")
         sys.exit(2)
+
+    _upload_question_figures(raw_questions, pdf_folder_name, upload_mode=args.upload_images)
 
     langs_list = [x.strip() for x in args.languages.split("+") if x.strip()]
     if args.verify_ai or os.environ.get("GEMINI_API_KEY"):
@@ -759,5 +860,6 @@ if __name__ == "__main__":
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--pos-marks", type=float, default=1.0)
     ap.add_argument("--neg-marks", type=float, default=0.25)
+    ap.add_argument("--upload-images", default="auto", choices=["auto", "none"], help="Upload extracted diagrams to Cloudinary (auto or none)")
     ap.add_argument("--verify-ai", action="store_true")
     run_factory(ap.parse_args())

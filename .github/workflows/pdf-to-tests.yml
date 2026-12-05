@@ -59,6 +59,14 @@ on:
         description: 'Maker-X testType label'
         required: false
         default: 'Previous Year Paper'
+      upload_images:
+        description: 'Upload extracted question/option diagrams to Cloudinary (auto or none)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - none
       commit_outputs:
         description: 'Commit generated JSONs to output_tests/ on main?'
         required: false
@@ -101,6 +109,7 @@ jobs:
       - name: Resolve target PDF(s) & run Universal Test Factory
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
           ACE_FINAL_JSON_DIR: ${{ github.workspace }}/output_tests
         run: |
           mkdir -p output_tests inbox_pdfs
@@ -112,6 +121,7 @@ jobs:
           LANGS="${{ github.event.inputs.languages || 'pa+en' }}"
           OCR_LANG="${{ github.event.inputs.ocr_lang || 'auto' }}"
           TEST_TYPE="${{ github.event.inputs.test_type || 'Previous Year Paper' }}"
+          UPLOAD_IMAGES="${{ github.event.inputs.upload_images || 'auto' }}"
 
           if [ -n "$PDF_URL" ]; then
             echo "Downloading PDF from URL..."
@@ -149,6 +159,7 @@ jobs:
               --languages "$LANGS" \
               --ocr-lang "$OCR_LANG" \
               --test-type "$TEST_TYPE" \
+              --upload-images "$UPLOAD_IMAGES" \
               --out-dir "$ACE_FINAL_JSON_DIR"
           done <<< "$TARGETS"
 
