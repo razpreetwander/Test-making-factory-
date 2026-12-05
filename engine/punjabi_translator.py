@@ -103,69 +103,139 @@ def _store_cache(text_clean, translated, target_lang, source_lang):
         PUNJABI_CACHE[f"{source_lang}->{target_lang}:{text_clean}"] = translated
 
 
+def _translate_single_gtx(text, target_lang, source_lang):
+    """Translate a single string cleanly via Google gtx/clients5 GET, splitting if URL-encoded length exceeds 1600."""
+    def _call_one(piece):
+        q_enc = urllib.parse.quote(piece)
+        for url in (
+            f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={source_lang}&tl={target_lang}&dt=t&q={q_enc}",
+            f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl={source_lang}&tl={target_lang}&q={q_enc}",
+        ):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if "translate_a/single" in url and isinstance(data, list) and data and data[0]:
+                    return "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
+                if isinstance(data, list) and data and data[0]:
+                    if isinstance(data[0], list):
+                        return "".join(str(p[0]) for p in data[0] if isinstance(p, list) and p).strip()
+                    return str(data[0]).strip()
+            except Exception:
+                continue
+        return None
+
+    if len(urllib.parse.quote(text)) <= 1600:
+        res = _call_one(text)
+        if res is not None:
+            return res
+        raise RuntimeError("Single-item Google Translate failed")
+
+    # Split long passage along sentence/newline boundaries under safe GET length
+    segs = re.split(r"(?<=[\.\।\?\n])\s+", text)
+    out_parts = []
+    cur = ""
+    for seg in segs:
+        if not seg:
+            continue
+        cand = f"{cur} {seg}".strip() if cur else seg
+        if len(urllib.parse.quote(cand)) <= 1500:
+            cur = cand
+        else:
+            if cur:
+                tr = _call_one(cur)
+                if tr is None:
+                    raise RuntimeError("Passage segment translation failed")
+                out_parts.append(tr)
+            if len(urllib.parse.quote(seg)) <= 1500:
+                cur = seg
+            else:
+                # Hard slice oversized unpunctuated segment
+                for st in range(0, len(seg), 250):
+                    tr = _call_one(seg[st:st + 250])
+                    if tr is None:
+                        raise RuntimeError("Passage slice translation failed")
+                    out_parts.append(tr)
+                cur = ""
+    if cur:
+        tr = _call_one(cur)
+        if tr is None:
+            raise RuntimeError("Trailing passage segment translation failed")
+        out_parts.append(tr)
+    return " ".join(out_parts).strip()
+
+
 def _google_translate_batch(c_items, target_lang, source_lang):
     delimiter = "\n@@@\n"
     bundle = delimiter.join(c_items)
+    q_enc = urllib.parse.quote(bundle)
 
-    # 1. clients5 batch endpoint
-    try:
-        url = (
-            f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex"
-            f"&sl={source_lang}&tl={target_lang}&q=" + urllib.parse.quote(bundle[:3500])
-        )
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, list) and data and data[0]:
-                raw_joined = str(data[0])
-                if isinstance(data[0], list):
-                    raw_joined = "".join(str(part[0]) for part in data[0] if isinstance(part, list) and part)
-                parts = [p.strip() for p in re.split(r"\s*@@@\s*", raw_joined)]
+    if len(c_items) > 1 and len(q_enc) <= 2200:
+        # 1. clients5 batch endpoint
+        try:
+            url = (
+                f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex"
+                f"&sl={source_lang}&tl={target_lang}&q={q_enc}"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, list) and data and data[0]:
+                    raw_joined = str(data[0])
+                    if isinstance(data[0], list):
+                        raw_joined = "".join(str(part[0]) for part in data[0] if isinstance(part, list) and part)
+                    parts = [p.strip() for p in re.split(r"\s*@\s*@\s*@\s*", raw_joined)]
+                    if len(parts) == len(c_items):
+                        return parts
+        except Exception:
+            pass
+
+        # 2. translate.googleapis.com batch endpoint
+        try:
+            fb_url = (
+                f"https://translate.googleapis.com/translate_a/single?client=gtx"
+                f"&sl={source_lang}&tl={target_lang}&dt=t&q={q_enc}"
+            )
+            fb_req = urllib.request.Request(fb_url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(fb_req, timeout=15) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+                raw_joined = "".join(seg[0] for seg in (payload[0] or []) if seg and seg[0])
+                parts = [p.strip() for p in re.split(r"\s*@\s*@\s*@\s*", raw_joined)]
                 if len(parts) == len(c_items):
                     return parts
-    except Exception:
-        pass
+        except Exception:
+            pass
 
-    # 2. translate.googleapis.com batch endpoint
-    try:
-        fb_url = (
-            f"https://translate.googleapis.com/translate_a/single?client=gtx"
-            f"&sl={source_lang}&tl={target_lang}&dt=t&q=" + urllib.parse.quote(bundle[:3500])
-        )
-        fb_req = urllib.request.Request(fb_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(fb_req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-            raw_joined = "".join(seg[0] for seg in (payload[0] or []) if seg and seg[0])
-            parts = [p.strip() for p in re.split(r"\s*@@@\s*", raw_joined)]
-            if len(parts) == len(c_items):
-                return parts
-    except Exception:
-        pass
-
-    # 3. Per-item MyMemory fallback (handles HTTP 429 on Google endpoints)
+    # 3. Reliable single-item Google gtx/clients5 fallback (and MyMemory last resort per item)
     src_pair = "en" if source_lang == "auto" else source_lang
     out = []
     any_ok = False
     for item in c_items:
-        if len(item) > 480:
-            out.append(item)
-            continue
         try:
-            mm_url = (
-                f"https://api.mymemory.translated.net/get?q="
-                + urllib.parse.quote(item)
-                + f"&langpair={src_pair}|{target_lang}"
-            )
-            mm_req = urllib.request.Request(mm_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(mm_req, timeout=12) as resp:
-                mm_data = json.loads(resp.read().decode("utf-8"))
-                t_txt = (mm_data.get("responseData") or {}).get("translatedText", "").strip()
-                if mm_data.get("responseStatus") == 200 and t_txt and t_txt.upper() != "QUERY LENGTH LIMIT EXCEEDED":
-                    out.append(t_txt)
-                    any_ok = True
-                    continue
+            t_gtx = _translate_single_gtx(item, target_lang, source_lang)
+            out.append(t_gtx)
+            any_ok = True
+            continue
         except Exception:
             pass
+
+        if len(item) <= 480:
+            try:
+                mm_url = (
+                    f"https://api.mymemory.translated.net/get?q="
+                    + urllib.parse.quote(item)
+                    + f"&langpair={src_pair}|{target_lang}"
+                )
+                mm_req = urllib.request.Request(mm_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(mm_req, timeout=12) as resp:
+                    mm_data = json.loads(resp.read().decode("utf-8"))
+                    t_txt = (mm_data.get("responseData") or {}).get("translatedText", "").strip()
+                    if mm_data.get("responseStatus") == 200 and t_txt and t_txt.upper() != "QUERY LENGTH LIMIT EXCEEDED":
+                        out.append(t_txt)
+                        any_ok = True
+                        continue
+            except Exception:
+                pass
         out.append(item)
 
     if not any_ok:
@@ -187,6 +257,10 @@ def translate_bundle(items, target_lang="pa", source_lang="auto"):
         if target_lang == "pa" and re.search(r"[\u0A00-\u0A7F]", it_clean) and not re.search(r"[A-Za-z]", it_clean) and not has_devanagari(it_clean):
             results[i] = it_clean
             continue
+        # If target is en and there is no Gurmukhi or Devanagari script, keep as-is
+        if target_lang == "en" and not re.search(r"[\u0A00-\u0A7F\u0900-\u097F]", it_clean):
+            results[i] = it_clean
+            continue
 
         cached = _lookup_cache(it_clean, target_lang, source_lang)
         if cached is not None:
@@ -198,10 +272,21 @@ def translate_bundle(items, target_lang="pa", source_lang="auto"):
     if not to_fetch:
         return results
 
-    chunk_size = 15
-    for c_start in range(0, len(to_fetch), chunk_size):
-        c_items = to_fetch[c_start:c_start + chunk_size]
-        c_indices = indices[c_start:c_start + chunk_size]
+    delimiter = "\n@@@\n"
+    batches = []
+    cur_items, cur_indices = [], []
+    for it_clean, idx in zip(to_fetch, indices):
+        candidate = cur_items + [it_clean]
+        if cur_items and (len(candidate) > 10 or len(urllib.parse.quote(delimiter.join(candidate))) > 1800):
+            batches.append((cur_items, cur_indices))
+            cur_items, cur_indices = [it_clean], [idx]
+        else:
+            cur_items.append(it_clean)
+            cur_indices.append(idx)
+    if cur_items:
+        batches.append((cur_items, cur_indices))
+
+    for c_items, c_indices in batches:
         for attempt in range(2):
             try:
                 translated_parts = _google_translate_batch(c_items, target_lang, source_lang)
@@ -212,7 +297,7 @@ def translate_bundle(items, target_lang="pa", source_lang="auto"):
                 break
             except Exception:
                 if attempt == 0:
-                    time.sleep(1.0)
+                    time.sleep(0.8)
                 else:
                     pass
 

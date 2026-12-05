@@ -141,19 +141,22 @@ def download_run_artifacts(repo, run_id, token, dest_dir=None):
         print("⚠️ No artifacts found on this run.")
         return []
 
+    import requests as _req
     extracted = []
     for art in arts:
         dl_url = art["archive_download_url"]
-        req = urllib.request.Request(
+        resp = _req.get(
             dl_url,
             headers={
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/vnd.github+json",
                 "User-Agent": "antigem-test-factory",
             },
+            timeout=180,
+            allow_redirects=True,
         )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            zip_bytes = resp.read()
+        resp.raise_for_status()
+        zip_bytes = resp.content
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
             zf.extractall(dest)
             extracted.extend(zf.namelist())

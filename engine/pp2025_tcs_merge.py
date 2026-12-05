@@ -73,19 +73,17 @@ def _classify_shift(raw_shift):
 
 def _canonical_section(raw_sec):
     low = (raw_sec or "").lower()
-    if "qualifying" in low or ("punjabi language" in low and "english" not in low):
+    if any(tok in low for tok in ("qualif", "quolif", "qulalif", "paper of punjabi")):
         return "Qualifying Paper of Punjabi Language"
-    if "english" in low and "punjabi" in low:
+    if "english" in low or "punjabi" in low:
         return "English & Punjabi Language Skills"
-    if "english" in low:
-        return "English Language Skills"
-    if "quantitative" in low or "numerical" in low:
+    if "quantitative" in low or "numerical" in low or "quant" in low:
         return "Quantitative Aptitude & Numerical Skills"
     if "mental" in low or "reasoning" in low:
         return "Mental Ability & Logical Reasoning"
     if "digital" in low or "computer" in low:
         return "Digital Literacy & Awareness"
-    if "general awareness" in low:
+    if "general" in low or "awareness" in low:
         return "General Awareness"
     return raw_sec.strip() or "General Awareness"
 
@@ -144,18 +142,19 @@ def stage_split(chunks_dir, out_raw_shifts):
                 elif obj["type"] == "section":
                     sec = _canonical_section(obj.get("section", ""))
                     current_section = sec
-                    if "qualifying paper" in sec.lower():
+                    if "qualifying" in sec.lower():
                         current_paper = 2
             else:
                 if current_shift is None:
-                    _start_shift("Unknown-Date", "Shift 1", pno)
+                    # Skip any stray elements before first shift's Exam Date/Profile header
+                    continue
 
-                # Safety guard: if Paper 1 already has >= 80 Qs and Q.1..Q.4 restarts, switch to Paper 2!
+                # Safety guard: only trigger Paper 2 fallback if Paper 1 already has >= 96 Qs and Q.1..Q.2 restarts
                 try:
                     qn_int = int(re.sub(r"\D", "", str(obj.get("q_num", ""))) or "0")
                 except Exception:
                     qn_int = 0
-                if current_paper == 1 and len(current_shift["paper_1"]) >= 80 and 1 <= qn_int <= 4:
+                if current_paper == 1 and len(current_shift["paper_1"]) >= 96 and 1 <= qn_int <= 2:
                     current_paper = 2
                     current_section = "Qualifying Paper of Punjabi Language"
 
@@ -253,6 +252,8 @@ def _format_paper(raw_cards, title, folder_path, is_paper_2=False):
         c_idx = c.get("correct_idx", -1)
         c_letter = IDX_TO_LETTER[c_idx] if isinstance(c_idx, int) and 0 <= c_idx <= 3 else "?"
 
+        if not str(q_orig).strip() and not c.get("imageUrl"):
+            flagged.append({"q": num, "page": c.get("page"), "reason": "empty_question", "text": f"p.{c.get('page')} Q.{c.get('q_num')}"})
         if not isinstance(c_idx, int) or c_idx < 0 or c_idx > 3:
             flagged.append({"q": num, "page": c.get("page"), "reason": "missing_tick", "text": q_orig[:120]})
         if any(not str(o).strip() for o in opts_orig):

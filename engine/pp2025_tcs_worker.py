@@ -25,7 +25,7 @@ try:
     import fitz
 except ImportError:
     fitz = None
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageOps
 
 KIT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(KIT_ROOT, "engine"))
@@ -35,17 +35,12 @@ from cloudinary_uploader import is_configured as cloud_ready, upload_bytes
 
 def _clean_page_images(img_rgb):
     """
-    Create watermark-cleaned grayscale (for OCR) and RGB (for diagram crops).
+    Create watermark-cleaned RGB (for diagram crops) and min-channel grayscale (for geometry) at 2.0x.
     Preserves black, red, green text and gray section headers while removing pale pink DailyJobAlert watermark.
     """
     w, h = img_rgb.size
     r, g, b = img_rgb.split()
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
-
-    cleaned_ocr = mn.point(lambda p: 255 if p > 195 else (0 if p < 120 else int((p - 90) * 1.1)))
-    draw = ImageDraw.Draw(cleaned_ocr)
-    draw.rectangle((0, 0, w, int(h * 0.044)), fill=255)
-    draw.rectangle((0, int(h * 0.945), w, h), fill=255)
 
     mask = mn.point(lambda p: 255 if p > 195 else 0)
     white_bg = Image.new("RGB", (w, h), (255, 255, 255))
@@ -54,11 +49,31 @@ def _clean_page_images(img_rgb):
     draw_rgb.rectangle((0, 0, w, int(h * 0.044)), fill=(255, 255, 255))
     draw_rgb.rectangle((0, int(h * 0.945), w, h), fill=(255, 255, 255))
 
-    return cleaned_ocr, mn, cleaned_rgb
+    return mn, cleaned_rgb
+
+
+def _clean_ocr_image35(img_rgb35):
+    """Create 3.5x smooth anti-aliased grayscale (for crisp Gurmukhi OCR) and high-contrast binary (for gray banners)."""
+    w, h = img_rgb35.size
+    r, g, b = img_rgb35.split()
+    mn = ImageChops.darker(r, ImageChops.darker(g, b))
+
+    cleaned_ocr = mn.point(lambda p: 255 if p > 192 else max(0, int((p - 15) * 0.9)))
+    draw = ImageDraw.Draw(cleaned_ocr)
+    draw.rectangle((0, 0, w, int(h * 0.044)), fill=255)
+    draw.rectangle((0, int(h * 0.945), w, h), fill=255)
+
+    banner_bw = mn.point(lambda p: 255 if p > 205 else 0)
+    draw_b = ImageDraw.Draw(banner_bw)
+    draw_b.rectangle((0, 0, w, int(h * 0.044)), fill=255)
+    draw_b.rectangle((0, int(h * 0.945), w, h), fill=255)
+
+    return cleaned_ocr, banner_bw
 
 
 def _ocr_crop_text(crop_img, tmp_path, lang="pan+eng", psm="6"):
-    crop_img.save(tmp_path, quality=92)
+    padded = ImageOps.expand(crop_img, border=24, fill=255)
+    padded.save(tmp_path, format="PNG")
     res = subprocess.run(
         ["tesseract", tmp_path, "stdout", "-l", lang, "--psm", str(psm)],
         capture_output=True,
@@ -74,11 +89,13 @@ def _ocr_crop_text(crop_img, tmp_path, lang="pan+eng", psm="6"):
     return "\n".join(lines)
 
 
-def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng"):
-    """Return (text_lines_joined, max_word_bottom_y_relative_to_crop)."""
-    crop_img.save(tmp_path, quality=92)
+def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng", psm="6"):
+    """Return (text_lines_joined, max_word_bottom_y_relative_to_unpadded_crop)."""
+    pad = 24
+    padded = ImageOps.expand(crop_img, border=pad, fill=255)
+    padded.save(tmp_path, format="PNG")
     res = subprocess.run(
-        ["tesseract", tmp_path, "stdout", "-l", lang, "--psm", "6", "tsv"],
+        ["tesseract", tmp_path, "stdout", "-l", lang, "--psm", str(psm), "tsv"],
         capture_output=True,
         text=True,
     )
@@ -99,7 +116,8 @@ def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng"):
     for k in sorted(by_line.keys(), key=lambda key: min(x[0] for x in by_line[key])):
         ws = sorted(by_line[k], key=lambda x: x[1])
         lines.append(" ".join(x[2] for x in ws).strip())
-    return " ".join(lines).strip(), max_bot
+    unpadded_bot = max(0, max_bot - pad) if max_bot > 0 else 0
+    return " ".join(lines).strip(), unpadded_bot
 
 
 def _detect_h_lines(mn_img, x0_frac, x1_frac, min_cover_frac):
@@ -171,8 +189,21 @@ def _green_tick_row(img_rgb, opt_bounds):
     return best if counts[best] >= 3 else -1
 
 
+def _is_dark_cover(img_rgb):
+    """Detect dark-blue cover/title pages so we skip OCR cleanly."""
+    w, h = img_rgb.size
+    samples = [
+        img_rgb.getpixel((int(w * 0.25), int(h * 0.14))),
+        img_rgb.getpixel((int(w * 0.50), int(h * 0.14))),
+        img_rgb.getpixel((int(w * 0.75), int(h * 0.14))),
+    ]
+    return all(r < 75 and g < 105 and b < 145 for (r, g, b) in samples)
+
+
 def _segment_question_cards(img_rgb, mn_img):
     """Locate every Question Card on the page using wide borders, mid option borders, and green/red marks."""
+    if _is_dark_cover(img_rgb):
+        return [], []
     w, h = img_rgb.size
     wide_ys = _detect_h_lines(mn_img, 0.07, 0.92, 0.72)
     mid_ys = _detect_h_lines(mn_img, 0.10, 0.63, 0.43)
@@ -223,18 +254,35 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
     img_rgb = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
     w, h = img_rgb.size
 
-    cleaned_ocr, mn_img, cleaned_rgb = _clean_page_images(img_rgb)
+    if _is_dark_cover(img_rgb):
+        return {"page": pno, "events": [], "cards": []}
+
+    mn_img, cleaned_rgb = _clean_page_images(img_rgb)
     cards, wide_ys = _segment_question_cards(img_rgb, mn_img)
 
-    tmp_crop = os.path.join(tmp_dir, f"crop_{pno}.jpg")
+    # Render 3.5x grayscale for razor-sharp Gurmukhi + English OCR (while geometry/diagrams use 2.0x)
+    pix35 = page.get_pixmap(matrix=fitz.Matrix(3.5, 3.5), alpha=False)
+    img_rgb35 = Image.frombytes("RGB", [pix35.width, pix35.height], pix35.samples)
+    w35, h35 = img_rgb35.size
+    sx, sy = w35 / float(w), h35 / float(h)
+    cleaned_ocr35, banner_bw35 = _clean_ocr_image35(img_rgb35)
+
+    def _sbox(x0, y0, x1, y1):
+        ax0 = max(0, min(w35 - 2, int(round(x0 * sx))))
+        ay0 = max(0, min(h35 - 2, int(round(y0 * sy))))
+        ax1 = max(ax0 + 2, min(w35, int(round(x1 * sx))))
+        ay1 = max(ay0 + 2, min(h35, int(round(y1 * sy))))
+        return (ax0, ay0, ax1, ay1)
+
+    tmp_crop = os.path.join(tmp_dir, f"crop_{pno}.png")
     events = []
     out_cards = []
 
     # Check top profile box if page has Exam Date / Exam Shift (always above first card when first card starts low)
     first_card_top = cards[0]["card_top"] if cards else int(h * 0.90)
     if first_card_top > int(h * 0.45):
-        prof_box = (int(w * 0.06), int(h * 0.14), int(w * 0.65), min(first_card_top - 4, int(h * 0.65)))
-        prof_txt = _ocr_crop_text(cleaned_ocr.crop(prof_box), tmp_crop, lang="eng", psm="6")
+        prof_box = _sbox(int(w * 0.06), int(h * 0.14), int(w * 0.65), min(first_card_top - 4, int(h * 0.65)))
+        prof_txt = _ocr_crop_text(cleaned_ocr35.crop(prof_box), tmp_crop, lang="eng", psm="6")
         m_date = re.search(r"Exam\s*Date\s*[:\-]?\s*([0-9OlI/\-\.]{6,14})", prof_txt, re.I)
         m_shift = re.search(r"Exam\s*Shift\s*[:\-]?\s*([^\n]+)", prof_txt, re.I)
         if m_date or m_shift:
@@ -246,13 +294,19 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                 "exam_shift": m_shift.group(1).strip() if m_shift else "",
             })
 
+    sec_re = re.compile(
+        r"(?:Se[ct][a-z]*\s*[:\.\-]?\s*)?((?:General\s+Aware|Quant[ia]tative|Numerical\s+Skil|"
+        r"Mental\s+Abil|Logical\s+Reas|English\s+Lang|Punjabi\s+Lang|Digital\s+Lit|"
+        r"Qu[ao]l[il]fying\s+Pap)[^\n]*)",
+        re.I,
+    )
+
     for c_idx, card in enumerate(cards):
         card_top = card["card_top"]
         gap_top = card["prev_end"]
         # Scan gap between previous card end (or profile box bottom) and card_top for Section banners!
         scan_banner_top = max(int(h * 0.044), gap_top)
         if c_idx == 0 and first_card_top > int(h * 0.45):
-            # Look just above Card 1 (below profile box bottom ~ 0.66*h)
             below_prof = [wy for wy in wide_ys if int(h * 0.60) < wy < card_top]
             if below_prof:
                 scan_banner_top = below_prof[0]
@@ -260,65 +314,81 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                 scan_banner_top = max(int(h * 0.66), card_top - 75)
 
         if card_top - scan_banner_top >= 24:
-            banner_crop = cleaned_ocr.crop((int(w * 0.06), scan_banner_top + 2, int(w * 0.78), card_top - 2))
+            banner_crop = banner_bw35.crop(_sbox(int(w * 0.06), scan_banner_top + 2, int(w * 0.84), card_top - 2))
             b_txt = _ocr_crop_text(banner_crop, tmp_crop, lang="eng", psm="6")
             for bln in b_txt.splitlines():
-                m_sec = re.search(r"(?:Section\s*[:\.\-]\s*)?((?:General\s+Awareness|Quantitative\s+Aptitude|Mental\s+Ability|English\s+Language\s+Skills|Digital\s+Literacy|Qualifying\s+Paper\s+of\s+Punjabi)[^\n]*)", bln, re.I)
+                m_sec = sec_re.search(bln)
                 if m_sec:
                     events.append({"type": "section", "page": pno, "top": scan_banner_top, "section": m_sec.group(1).strip()})
 
         o = card["o"]
         inner = card["inner_divs"]
 
-        # Extract Question Number from Q. column (x: 6.4%..10.6%, top 70px of question band)
+        # Extract Comprehension passage + SubQuestion separator if present
         passage = ""
         q_y0 = card_top
         if len(inner) >= 2:
-            # Comprehension box present! Find SubQuestion No divider
-            # Last divider before o[0] separates SubQuestion No from Question text (or Comprehension -> SubQ -> Q)
             comp_top = inner[0] if inner[0] - card_top < 45 else card_top
             subq_idx = None
             for di, dy in enumerate(inner):
                 if 18 <= dy - (inner[di - 1] if di > 0 else card_top) <= 45:
-                    # Peek text in this narrow ~28px band to see if it's SubQuestion No
-                    probe = _ocr_crop_text(
-                        cleaned_ocr.crop((int(w * 0.08), (inner[di - 1] if di > 0 else card_top) + 2, int(w * 0.45), dy - 2)),
-                        tmp_crop, lang="eng", psm="7"
-                    )
+                    probe_crop = cleaned_ocr35.crop(_sbox(int(w * 0.08), (inner[di - 1] if di > 0 else card_top) + 2, int(w * 0.45), dy - 2))
+                    probe = _ocr_crop_text(probe_crop, tmp_crop, lang="eng", psm="7")
                     if "SubQuestion" in probe or "Sub" in probe:
                         subq_idx = di
                         break
             if subq_idx is not None and subq_idx > 0:
-                comp_crop = cleaned_ocr.crop((int(w * 0.106), comp_top + 3, int(w * 0.92), inner[subq_idx - 1] - 3))
+                comp_crop = cleaned_ocr35.crop(_sbox(int(w * 0.106), comp_top + 3, int(w * 0.92), inner[subq_idx - 1] - 3))
                 passage = _ocr_crop_text(comp_crop, tmp_crop, lang="pan+eng", psm="6").strip()
                 passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", passage, flags=re.I).strip()
                 q_y0 = inner[subq_idx]
             elif len(inner) >= 1 and inner[0] - card_top > 55:
-                comp_crop = cleaned_ocr.crop((int(w * 0.106), card_top + 3, int(w * 0.92), inner[0] - 3))
+                comp_crop = cleaned_ocr35.crop(_sbox(int(w * 0.106), card_top + 3, int(w * 0.92), inner[0] - 3))
                 passage = _ocr_crop_text(comp_crop, tmp_crop, lang="pan+eng", psm="6").strip()
                 passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", passage, flags=re.I).strip()
                 q_y0 = inner[-1] if inner[-1] < o[0] - 25 else inner[0]
 
-        # Question number crop (x: 6.4%..10.6%)
-        qnum_crop = cleaned_ocr.crop((int(w * 0.064), q_y0 + 2, int(w * 0.106), min(o[0] - 2, q_y0 + 75)))
+        # Question number crop (x: 6.4%..10.6%) — empty if unreadable, never fake c_idx+1
+        qnum_crop = cleaned_ocr35.crop(_sbox(int(w * 0.064), q_y0 + 3, int(w * 0.105), min(o[0] - 2, q_y0 + 75)))
         qnum_txt = _ocr_crop_text(qnum_crop, tmp_crop, lang="eng", psm="6")
         digits = re.sub(r"\D", "", qnum_txt)
-        q_num = digits if digits else str(c_idx + 1)
+        if not digits:
+            qnum_txt = _ocr_crop_text(qnum_crop, tmp_crop, lang="eng", psm="7")
+            digits = re.sub(r"\D", "", qnum_txt)
+        q_num = digits or ""
 
-        # Question text crop (x: 10.6%..92%, y: q_y0+3 .. o[0]-3)
-        q_crop = cleaned_ocr.crop((int(w * 0.106), q_y0 + 3, int(w * 0.92), o[0] - 3))
-        q_text, text_bot_rel = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng")
+        # Question text crop (x: 10.8%..92%, y: q_y0+4 .. o[0]-4) with inset & psm fallback
+        q_top_2x = q_y0 + 4
+        q_bot_2x = max(q_top_2x + 8, o[0] - 4)
+        q_crop = cleaned_ocr35.crop(_sbox(int(w * 0.108), q_top_2x, int(w * 0.92), q_bot_2x))
+        q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="6")
+        if not q_text.strip():
+            q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="7")
+        if not q_text.strip():
+            q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="4")
+        if not q_text.strip():
+            qt_top = min(o[0] - 6, q_y0 + 6)
+            qt_bot = max(qt_top + 6, o[0] - 6)
+            q_crop_tight = cleaned_ocr35.crop(_sbox(int(w * 0.108), qt_top, int(w * 0.92), qt_bot))
+            q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="pan+eng", psm="7")
+            if not q_text.strip():
+                q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="eng", psm="7")
 
         # If Latin dominates Gurmukhi, re-OCR with pure eng for razor-sharp English
         latin = len(re.findall(r"[A-Za-z]", q_text))
         gurmukhi = len(re.findall(r"[\u0A00-\u0A7F]", q_text))
         is_eng_q = latin > max(15, gurmukhi * 2)
         if is_eng_q:
-            q_text, text_bot_rel = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="eng")
+            q_en_try, bot_en_try = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="eng", psm="6")
+            if not q_en_try.strip():
+                q_en_try, bot_en_try = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="eng", psm="7")
+            if q_en_try.strip():
+                q_text, max_bot35 = q_en_try, bot_en_try
 
-        # Check for Question Diagram below text_bot_rel inside [q_y0 + text_bot_rel, o[0]]
+        text_bot_rel = max_bot35 / sy
+        # Check for Question Diagram below text_bot_rel inside [q_top_2x + text_bot_rel, o[0]]
         q_img_url = ""
-        abs_text_bot = q_y0 + 3 + text_bot_rel
+        abs_text_bot = q_top_2x + text_bot_rel
         if o[0] - abs_text_bot >= 46:
             q_diag_box = _tight_ink_box(mn_img, abs_text_bot + 5, o[0] - 4, 0.108, 0.64, min_w=36, min_h=36)
             if q_diag_box and upload_images and cloud_ready():
@@ -328,16 +398,19 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                     folder="ace_exams_v2/pp2025_part2",
                 )
 
-        # Extract 4 Options individually (x: 13.8%..65.8%)
+        # Extract 4 Options individually (x: 13.8%..65.8%) from 3.5x crop
         opt_lang = "eng" if is_eng_q else "pan+eng"
         opts = []
         opt_urls = ["", "", "", ""]
         for k in range(4):
             oy0, oy1 = o[k] + 3, o[k + 1] - 3
             row_h = oy1 - oy0
-            o_crop = cleaned_ocr.crop((int(w * 0.138), oy0, int(w * 0.658), oy1))
+            o_crop = cleaned_ocr35.crop(_sbox(int(w * 0.138), oy0, int(w * 0.658), oy1))
             psm_mode = "7" if row_h <= 46 else "6"
             o_txt = _ocr_crop_text(o_crop, tmp_crop, lang=opt_lang, psm=psm_mode)
+            if not o_txt.strip():
+                alt_psm = "6" if psm_mode == "7" else "7"
+                o_txt = _ocr_crop_text(o_crop, tmp_crop, lang=opt_lang, psm=alt_psm)
             # If option looks mostly Latin while opt_lang was pan+eng, retry with eng
             if opt_lang != "eng" and len(re.findall(r"[A-Za-z]", o_txt)) > max(8, len(re.findall(r"[\u0A00-\u0A7F]", o_txt)) * 2):
                 o_txt = _ocr_crop_text(o_crop, tmp_crop, lang="eng", psm=psm_mode)
