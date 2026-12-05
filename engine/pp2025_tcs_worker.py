@@ -58,16 +58,23 @@ def _clean_ocr_image35(img_rgb35):
     r, g, b = img_rgb35.split()
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
 
-    cleaned_ocr = mn.point(lambda p: 255 if p > 192 else max(0, int((p - 15) * 0.9)))
+    cleaned_ocr = mn.point(lambda p: 255 if p > 200 else max(0, int((p - 25) * 1.0)))
     banner_bw = mn.point(lambda p: 255 if p > 205 else 0)
     boost_bw = mn.point(lambda p: 255 if p > 205 else (0 if p < 165 else int((p - 165) * 6)))
 
     for im in (cleaned_ocr, banner_bw, boost_bw):
         draw = ImageDraw.Draw(im)
-        draw.rectangle((0, 0, w, int(h * 0.044)), fill=255)
+        draw.rectangle((0, 0, w, int(h * 0.036)), fill=255)
         draw.rectangle((0, int(h * 0.945), w, h), fill=255)
 
     return cleaned_ocr, banner_bw, boost_bw
+
+
+def _tight_crop(gray_img):
+    """Tightly trim blank outer margins around dark ink for reliable --psm 13 single-line OCR."""
+    inv = ImageOps.invert(gray_img)
+    bbox = inv.getbbox()
+    return gray_img.crop(bbox) if bbox else gray_img
 
 
 def _ocr_crop_text(crop_img, tmp_path, lang="pan+eng", psm="6"):
@@ -412,7 +419,8 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
         if diag_y0 is not None and diag_y0 >= q_top_2x + 14:
             q_ocr_bot_2x = min(q_bot_2x, max(q_top_2x + 10, diag_y0 - 4))
 
-        q_crop = cleaned_ocr35.crop(_sbox(int(w * 0.108), q_top_2x, int(w * 0.92), q_ocr_bot_2x))
+        q_box35 = _sbox(int(w * 0.108), q_top_2x, int(w * 0.92), q_ocr_bot_2x)
+        q_crop = cleaned_ocr35.crop(q_box35)
         q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="6")
         if not q_text.strip():
             q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="7")
@@ -425,6 +433,12 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
             q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="pan+eng", psm="7")
             if not q_text.strip():
                 q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="eng", psm="7")
+
+        # Rescue dropped Line-1 (e.g. Page 12 Q26) when a >=34px box yields suspiciously short <36 char text
+        if diag_y0 is None and (q_ocr_bot_2x - q_top_2x) >= 34 and len(q_text.strip()) < 36:
+            q_raw_txt, raw_bot = _ocr_crop_tsv_bottom(img_rgb35.crop(q_box35).convert("L"), tmp_crop, lang="pan+eng", psm="6")
+            if len(q_raw_txt.strip()) >= max(len(q_text.strip()) + 15, 38):
+                q_text, max_bot35 = q_raw_txt, raw_bot
 
         # If Latin dominates Gurmukhi, re-OCR with pure eng for razor-sharp English
         latin = len(re.findall(r"[A-Za-z]", q_text))
@@ -476,6 +490,11 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                     continue
 
             o_box35 = _sbox(int(w * 0.138), oy0, int(w * 0.658), oy1)
+            def _strip_opt(raw_s):
+                s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])*\s*[1-4][\.\-\),:]+\s*", "", raw_s).strip()
+                s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])+\s*[1-4]\s+(?=[\u0A00-\u0A7FA-Za-z])", "", s1).strip()
+                return re.sub(r"\s+", " ", s1).strip()
+
             o_crop = cleaned_ocr35.crop(o_box35)
             psm_mode = "7" if row_h <= 46 else "6"
             alt_psm = "6" if psm_mode == "7" else "7"
@@ -485,21 +504,37 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
             if opt_lang != "eng" and len(re.findall(r"[A-Za-z]", o_txt)) > max(8, len(re.findall(r"[\u0A00-\u0A7F]", o_txt)) * 2):
                 o_txt = _ocr_crop_text(o_crop, tmp_crop, lang="eng", psm=psm_mode)
 
-            o_txt_clean = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«])*\s*[1-4][\.\-\)\s]+", "", o_txt).strip()
-            o_txt_clean = re.sub(r"\s+", " ", o_txt_clean).strip()
+            o_txt_clean = _strip_opt(o_txt)
 
-            # Retry pale red/green option text using high-contrast boost_bw35 if empty or just marker left!
+            # Retry pale red/green option text using boost_bw35 and tight-crop --psm 13
             if not re.search(r"[\u0A00-\u0A7F0-9A-Za-z]", o_txt_clean):
-                b_crop = boost_bw35.crop(o_box35)
-                b_txt = _ocr_crop_text(b_crop, tmp_crop, lang=opt_lang, psm=psm_mode)
-                if not b_txt.strip():
-                    b_txt = _ocr_crop_text(b_crop, tmp_crop, lang=opt_lang, psm=alt_psm)
-                if opt_lang != "eng" and len(re.findall(r"[A-Za-z]", b_txt)) > max(8, len(re.findall(r"[\u0A00-\u0A7F]", b_txt)) * 2):
-                    b_txt = _ocr_crop_text(b_crop, tmp_crop, lang="eng", psm=psm_mode)
-                b_clean = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«])*\s*[1-4][\.\-\)\s]+", "", b_txt).strip()
-                b_clean = re.sub(r"\s+", " ", b_clean).strip()
-                if re.search(r"[\u0A00-\u0A7F0-9A-Za-z]", b_clean):
-                    o_txt_clean = b_clean
+                b_raw_crop = boost_bw35.crop(o_box35)
+                b_candidates = [
+                    _ocr_crop_text(b_raw_crop, tmp_crop, lang=opt_lang, psm=psm_mode),
+                    _ocr_crop_text(_tight_crop(b_raw_crop), tmp_crop, lang=opt_lang, psm="13"),
+                    _ocr_crop_text(_tight_crop(o_crop), tmp_crop, lang=opt_lang, psm="13"),
+                ]
+                for cand_txt in b_candidates:
+                    if not cand_txt.strip():
+                        continue
+                    if opt_lang != "eng" and len(re.findall(r"[A-Za-z]", cand_txt)) > max(8, len(re.findall(r"[\u0A00-\u0A7F]", cand_txt)) * 2):
+                        cand_txt = _ocr_crop_text(o_crop, tmp_crop, lang="eng", psm="13")
+                    c_clean = _strip_opt(cand_txt)
+                    if re.search(r"[\u0A00-\u0A7F0-9A-Za-z]", c_clean):
+                        o_txt_clean = c_clean
+                        break
+
+            # Rescue mixed Gurmukhi + lowercase Latin hallucination (e.g. 'faa', 'wr', 'fe') via pure pan --psm 13
+            if (
+                not is_eng_q
+                and opt_lang != "eng"
+                and re.search(r"[\u0A00-\u0A7F]", o_txt_clean)
+                and re.search(r"(?<![A-Za-z])(?!km\b|cm\b|mm\b|kg\b|gm\b|mg\b|ml\b|hr\b|min\b|sec\b|am\b|pm\b|vs\b)[a-z]{2,6}(?![A-Za-z])", o_txt_clean)
+            ):
+                p13_txt = _ocr_crop_text(_tight_crop(boost_bw35.crop(o_box35)), tmp_crop, lang="pan", psm="13")
+                p13_clean = _strip_opt(p13_txt)
+                if len(re.findall(r"[\u0A00-\u0A7F]", p13_clean)) >= len(re.findall(r"[\u0A00-\u0A7F]", o_txt_clean)) and not re.search(r"[A-Za-z]", p13_clean):
+                    o_txt_clean = p13_clean
 
             o_txt = o_txt_clean
             # Fallback Option Figure check if still empty or non-alnum symbol noise
