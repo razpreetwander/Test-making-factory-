@@ -166,41 +166,47 @@ def _translate_single_gtx(text, target_lang, source_lang):
 
 
 def _google_translate_batch(c_items, target_lang, source_lang):
-    delimiter = "\n@@@\n"
-    bundle = delimiter.join(c_items)
-    q_enc = urllib.parse.quote(bundle)
-
-    if len(c_items) > 1 and len(q_enc) <= 2200:
-        # 1. clients5 batch endpoint
+    # 1. Fastest & zero-delimiter-corruption: multi-q form POST to clients5
+    if len(c_items) > 1 and sum(len(x) for x in c_items) <= 2800:
         try:
             url = (
                 f"https://clients5.google.com/translate_a/t?client=dict-chrome-ex"
-                f"&sl={source_lang}&tl={target_lang}&q={q_enc}"
+                f"&sl={source_lang}&tl={target_lang}"
             )
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            body = urllib.parse.urlencode([("q", it) for it in c_items]).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/x-www-form-urlencoded"},
+            )
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                if isinstance(data, list) and data and data[0]:
-                    raw_joined = str(data[0])
-                    if isinstance(data[0], list):
-                        raw_joined = "".join(str(part[0]) for part in data[0] if isinstance(part, list) and part)
-                    parts = [p.strip() for p in re.split(r"\s*@\s*@\s*@\s*", raw_joined)]
-                    if len(parts) == len(c_items):
-                        return parts
+                if isinstance(data, list) and len(data) == len(c_items):
+                    parsed = [
+                        (str(row[0]).strip() if isinstance(row, (list, tuple)) and row else str(row).strip())
+                        for row in data
+                    ]
+                    if len(parsed) == len(c_items) and all(parsed):
+                        return parsed
         except Exception:
             pass
 
-        # 2. translate.googleapis.com batch endpoint
+        # 2. translate.googleapis.com form POST batch fallback
         try:
             fb_url = (
                 f"https://translate.googleapis.com/translate_a/single?client=gtx"
-                f"&sl={source_lang}&tl={target_lang}&dt=t&q={q_enc}"
+                f"&sl={source_lang}&tl={target_lang}&dt=t"
             )
-            fb_req = urllib.request.Request(fb_url, headers={"User-Agent": "Mozilla/5.0"})
+            fb_body = urllib.parse.urlencode([("q", "\n---\n".join(c_items))]).encode("utf-8")
+            fb_req = urllib.request.Request(
+                fb_url,
+                data=fb_body,
+                headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/x-www-form-urlencoded"},
+            )
             with urllib.request.urlopen(fb_req, timeout=15) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
                 raw_joined = "".join(seg[0] for seg in (payload[0] or []) if seg and seg[0])
-                parts = [p.strip() for p in re.split(r"\s*@\s*@\s*@\s*", raw_joined)]
+                parts = [p.strip() for p in re.split(r"\s*---\s*", raw_joined)]
                 if len(parts) == len(c_items):
                     return parts
         except Exception:
@@ -244,6 +250,8 @@ def _google_translate_batch(c_items, target_lang, source_lang):
 
 
 def translate_bundle(items, target_lang="pa", source_lang="auto"):
+    from concurrent.futures import ThreadPoolExecutor
+
     results = list(items)
     to_fetch = []
     indices = []
@@ -272,34 +280,38 @@ def translate_bundle(items, target_lang="pa", source_lang="auto"):
     if not to_fetch:
         return results
 
-    delimiter = "\n@@@\n"
     batches = []
-    cur_items, cur_indices = [], []
+    cur_items, cur_indices, cur_chars = [], [], 0
     for it_clean, idx in zip(to_fetch, indices):
-        candidate = cur_items + [it_clean]
-        if cur_items and (len(candidate) > 10 or len(urllib.parse.quote(delimiter.join(candidate))) > 1800):
+        # Respect both batch item count and POST character budget (2200 raw chars)
+        if cur_items and (len(cur_items) >= 12 or cur_chars + len(it_clean) > 2200):
             batches.append((cur_items, cur_indices))
-            cur_items, cur_indices = [it_clean], [idx]
+            cur_items, cur_indices, cur_chars = [it_clean], [idx], len(it_clean)
         else:
             cur_items.append(it_clean)
             cur_indices.append(idx)
+            cur_chars += len(it_clean)
     if cur_items:
         batches.append((cur_items, cur_indices))
 
-    for c_items, c_indices in batches:
+    def _run_batch(pair):
+        c_items, c_indices = pair
         for attempt in range(2):
             try:
                 translated_parts = _google_translate_batch(c_items, target_lang, source_lang)
+                return c_items, c_indices, translated_parts
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.6)
+        return c_items, c_indices, None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for c_items, c_indices, translated_parts in pool.map(_run_batch, batches):
+            if translated_parts:
                 for idx_sub, trans_item in enumerate(translated_parts):
                     orig_item = c_items[idx_sub]
                     results[c_indices[idx_sub]] = trans_item
                     _store_cache(orig_item, trans_item, target_lang, source_lang)
-                break
-            except Exception:
-                if attempt == 0:
-                    time.sleep(0.8)
-                else:
-                    pass
 
     return results
 

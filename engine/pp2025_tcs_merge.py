@@ -92,7 +92,14 @@ def _canonical_section(raw_sec):
 
 def _apply_canonical_150_sections(cards_150):
     """Assign exact Punjab Police Constable 2025 Paper 1 (100 Qs) & Paper 2 (50 Qs) sections when shift has 150 Qs."""
-    # Exact TCS Paper 1 blueprint: 1-35 GA, 36-55 Quant, 56-75 Mental Ability, 76-95 EN/PA, 96-100 Digital Literacy
+    # Determine whether Q76-85 is English and Q86-95 is Punjabi (standard TCS order) or vice versa
+    def _script_balance(slice_cards):
+        txt = " ".join((c.get("q_text", "") + " " + " ".join(c.get("options", []))) for c in slice_cards)
+        return len(re.findall(r"[A-Za-z]", txt)) - len(re.findall(r"[\u0A00-\u0A7F]", txt))
+
+    eng_first = _script_balance(cards_150[75:85]) >= _script_balance(cards_150[85:95])
+
+    # Exact TCS Paper 1 blueprint: 1-35 GA, 36-55 Quant, 56-75 Mental Ability, 76-85 EN, 86-95 PA, 96-100 Digital Literacy
     p1 = []
     for idx, c in enumerate(cards_150[:100]):
         qc = dict(c)
@@ -102,8 +109,10 @@ def _apply_canonical_150_sections(cards_150):
             qc["section"] = "Quantitative Aptitude & Numerical Skills"
         elif idx < 75:
             qc["section"] = "Mental Ability & Logical Reasoning"
+        elif idx < 85:
+            qc["section"] = "English Language Skills" if eng_first else "Punjabi Language Skills"
         elif idx < 95:
-            qc["section"] = "English & Punjabi Language Skills"
+            qc["section"] = "Punjabi Language Skills" if eng_first else "English Language Skills"
         else:
             qc["section"] = "Digital Literacy & Awareness"
         p1.append(qc)
@@ -323,6 +332,9 @@ def _format_paper(raw_cards, title, folder_path, is_paper_2=False):
         elif "english" in sec.lower():
             lang_mode = "en_only"
             sec_out = "English Language Skills"
+        elif "punjabi" in sec.lower():
+            lang_mode = "pa_only"
+            sec_out = "Punjabi Language Skills"
         else:
             lang_mode = "bilingual"
             sec_out = sec

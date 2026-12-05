@@ -59,8 +59,14 @@ def _clean_ocr_image35(img_rgb35):
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
     pink_diff = ImageChops.subtract(r, ImageChops.lighter(g, b))
 
-    # Neutral OCR (black/gray text: questions, Q.N, passages, profile boxes): strip all pinkish watermark, stretch 30..224
-    pink_mask_all = pink_diff.point(lambda d: 255 if d > 13 else 0)
+    # Neutral OCR (black/gray text: questions, Q.N, passages, profile boxes): strip only pale pink watermark, keep dark ink over watermark!
+    pink_mask_all = ImageChops.darker(
+        pink_diff.point(lambda d: 255 if d > 15 else 0),
+        ImageChops.darker(
+            mn.point(lambda p: 255 if p >= 172 else 0),
+            r.point(lambda v: 255 if v >= 198 else 0),
+        ),
+    )
     mn_no_pink = ImageChops.lighter(mn, pink_mask_all)
     neutral_ocr = mn_no_pink.point(lambda p: 255 if p > 224 else max(0, min(255, int((p - 30) * 255 / 194))))
 
