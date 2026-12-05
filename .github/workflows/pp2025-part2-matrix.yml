@@ -1,0 +1,251 @@
+name: Punjab Police 2025 Part 2 (Parallel Matrix Factory)
+
+on:
+  workflow_dispatch:
+    inputs:
+      pdf_url:
+        description: 'Release asset or direct PDF URL'
+        required: true
+        default: 'https://github.com/razpreetwander/Test-making-factory-/releases/download/inputs-pp2025-part2/Punjab_Police_Constable_2025_All_Shifts_Part2.pdf'
+      test_shift1_only:
+        description: 'Run quick test on Shift 1 (Pages 1-59) only?'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      upload_images:
+        description: 'Upload visual diagrams & option figures to Cloudinary?'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      chunks: ${{ steps.calc.outputs.chunks }}
+      total_pages: ${{ steps.calc.outputs.total_pages }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -q pymupdf
+      - id: calc
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PDF_URL="${{ github.event.inputs.pdf_url }}"
+          if [[ "$PDF_URL" =~ https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+) ]]; then
+            gh release download "${BASH_REMATCH[2]}" --repo "${BASH_REMATCH[1]}" --pattern "${BASH_REMATCH[3]}" --output input.pdf
+          else
+            curl -L --fail -A "Mozilla/5.0" -o input.pdf "$PDF_URL"
+          fi
+          python3 - << 'EOF'
+          import json, math, os, fitz
+          doc = fitz.open("input.pdf")
+          total = len(doc)
+          doc.close()
+          if "${{ github.event.inputs.test_shift1_only }}" == "true":
+              chunks = [{"idx": 0, "start": 1, "end": min(59, total)}]
+          else:
+              n_jobs = 12
+              step = math.ceil(total / n_jobs)
+              chunks = []
+              for i in range(n_jobs):
+                  st = i * step + 1
+                  en = min(total, (i + 1) * step)
+                  if st <= en:
+                      chunks.append({"idx": i, "start": st, "end": en})
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"total_pages={total}\n")
+              fh.write(f"chunks={json.dumps(chunks)}\n")
+          print("Planned chunks:", chunks)
+          EOF
+
+  ocr-matrix:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJson(needs.plan.outputs.chunks) }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tesseract & Poppler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-pan tesseract-ocr-eng poppler-utils
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -q -r requirements.txt
+      - name: Download PDF & extract pages ${{ matrix.chunk.start }}..${{ matrix.chunk.end }}
+        env:
+          OMP_THREAD_LIMIT: '1'
+          GH_TOKEN: ${{ github.token }}
+          CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
+        run: |
+          PDF_URL="${{ github.event.inputs.pdf_url }}"
+          if [[ "$PDF_URL" =~ https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+) ]]; then
+            gh release download "${BASH_REMATCH[2]}" --repo "${BASH_REMATCH[1]}" --pattern "${BASH_REMATCH[3]}" --output input.pdf
+          else
+            curl -L --fail -A "Mozilla/5.0" -o input.pdf "$PDF_URL"
+          fi
+          UP_FLAG=""
+          if [ "${{ github.event.inputs.upload_images }}" = "true" ]; then
+            UP_FLAG="--upload-images"
+          fi
+          mkdir -p chunks_out
+          python3 engine/pp2025_tcs_worker.py \
+            --pdf input.pdf \
+            --start-page "${{ matrix.chunk.start }}" \
+            --end-page "${{ matrix.chunk.end }}" \
+            --workers 4 \
+            $UP_FLAG \
+            --out "chunks_out/chunk_${{ matrix.chunk.idx }}.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pp2025-ocr-${{ github.run_number }}-${{ matrix.chunk.idx }}
+          path: chunks_out/
+          retention-days: 3
+
+  split-shifts:
+    needs: ocr-matrix
+    runs-on: ubuntu-latest
+    outputs:
+      shift_batches: ${{ steps.mk_batches.outputs.batches }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -q -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pp2025-ocr-${{ github.run_number }}-*
+          path: all_chunks
+      - id: mk_batches
+        run: |
+          mkdir -p work_meta
+          python3 engine/pp2025_tcs_merge.py --stage split --chunks-dir all_chunks --raw-shifts work_meta/raw_shifts.json
+          python3 - << 'EOF'
+          import json, math, os
+          with open("work_meta/raw_shifts.json") as f:
+              d = json.load(f)
+          n = d["total_shifts"]
+          n_workers = 1 if n <= 5 else 6
+          step = math.ceil(n / n_workers)
+          batches = []
+          for i in range(n_workers):
+              st = i * step + 1
+              en = min(n, (i + 1) * step)
+              if st <= en:
+                  batches.append({"idx": i, "start": st, "end": en})
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"batches={json.dumps(batches)}\n")
+          print("Shift batches:", batches)
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pp2025-raw-shifts-${{ github.run_number }}
+          path: work_meta/raw_shifts.json
+          retention-days: 3
+
+  format-matrix:
+    needs: split-shifts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: ${{ fromJson(needs.split-shifts.outputs.shift_batches) }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -q -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: pp2025-raw-shifts-${{ github.run_number }}
+          path: work_meta
+      - name: Translate & format shifts ${{ matrix.batch.start }}..${{ matrix.batch.end }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p formatted_out
+          python3 engine/pp2025_tcs_merge.py \
+            --stage format \
+            --raw-shifts work_meta/raw_shifts.json \
+            --out-root formatted_out \
+            --shift-start "${{ matrix.batch.start }}" \
+            --shift-end "${{ matrix.batch.end }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pp2025-formatted-${{ github.run_number }}-${{ matrix.batch.idx }}
+          path: formatted_out/
+          retention-days: 3
+
+  package-zip:
+    needs: format-matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -q -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pp2025-formatted-${{ github.run_number }}-*
+          path: merged_root
+          merge-multiple: true
+      - name: Audit, build folder guide, and package Part 2 ZIP
+        run: |
+          python3 engine/pp2025_tcs_merge.py \
+            --stage package \
+            --out-root merged_root \
+            --zip-path final_bundle/Punjab_Police_2025_Part2_Tests.zip
+          ls -lh final_bundle/
+      - name: Write Summary
+        run: |
+          python3 - << 'EOF'
+          import json, os
+          rep_p = "merged_root/audit_report.json"
+          rev_p = "merged_root/needs_review.json"
+          sp = os.environ.get("GITHUB_STEP_SUMMARY")
+          if sp and os.path.exists(rep_p):
+              rep = json.load(open(rep_p))
+              rev = json.load(open(rev_p)) if os.path.exists(rev_p) else {"total_flagged": 0}
+              lines = [
+                  "## Punjab Police 2025 Part 2 Factory Summary",
+                  f"- **Total Paper Files**: {rep['total_files']}",
+                  f"- **Passed Clean**: {rep['passed_files']}",
+                  f"- **Total Questions**: {rep['total_questions']}",
+                  f"- **Flagged for Review**: {rev['total_flagged']}",
+                  "```json",
+                  json.dumps(rep["error_summary"], indent=2),
+                  "```",
+              ]
+              with open(sp, "a") as f:
+                  f.write("\n".join(lines) + "\n")
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pp2025-part2-final-zip-${{ github.run_number }}
+          path: final_bundle/Punjab_Police_2025_Part2_Tests.zip
+          retention-days: 30

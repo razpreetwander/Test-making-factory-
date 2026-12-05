@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""
+Merge, Shift/Paper-Split, Bilingual Format, Audit & Zip Packager for
+Punjab Police Constable 2025 Part 2 (30 Shifts x Paper 1 & Paper 2).
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import sys
+import zipfile
+
+KIT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(KIT_ROOT, "engine"))
+
+from paths import ensure_dir, get_final_json_dir
+from punjabi_translator import has_devanagari, save_cache, translate_bundle
+from ai_verifier import verify_questions_with_ai
+from audit_tests import audit_directory
+from folder_manager import update_folder_guide
+
+IDX_TO_LETTER = ["A", "B", "C", "D"]
+
+
+def _clean_date(raw_date):
+    s = (raw_date or "").strip()
+    # Fix common OCR letter-digit swaps inside dates
+    s = s.replace("O", "0").replace("o", "0").replace("I", "1").replace("l", "1")
+    m = re.search(r"(\d{1,2})\s*[/\-\.]\s*(\d{1,2})\s*[/\-\.]\s*(\d{2,4})", s)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
+        if len(y) == 2:
+            y = "20" + y
+        return f"{d:02d}-{mo:02d}-{y}"
+    return re.sub(r"[^A-Za-z0-9-]+", "-", s).strip("-") or "Unknown-Date"
+
+
+def _classify_shift(raw_shift):
+    s = (raw_shift or "").strip()
+    s_norm = s.replace("O", "0").replace("o", "0")
+    m = re.search(r"(\d{1,2})\s*[:\.]?\s*(\d{2})?\s*(AM|PM)?", s_norm, re.I)
+    slot = "Shift"
+    time_tag = ""
+    if m:
+        hr = int(m.group(1))
+        ampm = (m.group(3) or "").upper()
+        if ampm == "PM" and hr < 12:
+            hr_24 = hr + 12
+        elif ampm == "AM" and hr == 12:
+            hr_24 = 0
+        else:
+            hr_24 = hr
+        if hr_24 < 12:
+            slot = "Morning"
+        elif hr_24 < 14:
+            slot = "Afternoon"
+        else:
+            slot = "Evening"
+    # Extract compact time range like 9AM-12PM or 2PM-5PM
+    t_matches = re.findall(r"(\d{1,2})(?::(\d{2}))?\s*(AM|PM)", s_norm, re.I)
+    if len(t_matches) >= 2:
+        t1 = f"{t_matches[0][0]}{':' + t_matches[0][1] if t_matches[0][1] and t_matches[0][1] != '00' else ''}{t_matches[0][2].upper()}"
+        t2 = f"{t_matches[1][0]}{':' + t_matches[1][1] if t_matches[1][1] and t_matches[1][1] != '00' else ''}{t_matches[1][2].upper()}"
+        time_tag = f"{t1}-{t2}"
+    elif len(t_matches) == 1:
+        t1 = f"{t_matches[0][0]}{t_matches[0][2].upper()}"
+        time_tag = t1
+    label = f"{slot}_{time_tag}" if time_tag else slot
+    return slot, time_tag, label
+
+
+def _canonical_section(raw_sec):
+    low = (raw_sec or "").lower()
+    if "qualifying" in low or ("punjabi language" in low and "english" not in low):
+        return "Qualifying Paper of Punjabi Language"
+    if "english" in low and "punjabi" in low:
+        return "English & Punjabi Language Skills"
+    if "english" in low:
+        return "English Language Skills"
+    if "quantitative" in low or "numerical" in low:
+        return "Quantitative Aptitude & Numerical Skills"
+    if "mental" in low or "reasoning" in low:
+        return "Mental Ability & Logical Reasoning"
+    if "digital" in low or "computer" in low:
+        return "Digital Literacy & Awareness"
+    if "general awareness" in low:
+        return "General Awareness"
+    return raw_sec.strip() or "General Awareness"
+
+
+def stage_split(chunks_dir, out_raw_shifts):
+    chunk_files = sorted(glob.glob(os.path.join(chunks_dir, "**", "*.json"), recursive=True))
+    all_pages = []
+    for cf in chunk_files:
+        with open(cf, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and "pages" in data:
+            all_pages.extend(data["pages"])
+
+    all_pages.sort(key=lambda p: p["page"])
+    print(f"📚 Loaded {len(all_pages)} pages from {len(chunk_files)} chunk file(s).")
+
+    shifts = []
+    current_shift = None
+    current_paper = 1
+    current_section = "General Awareness"
+
+    def _start_shift(exam_date, exam_shift, page_no):
+        nonlocal current_shift, current_paper, current_section
+        d_str = _clean_date(exam_date)
+        slot, time_tag, label = _classify_shift(exam_shift)
+        idx = len(shifts) + 1
+        folder_name = f"{idx:02d}_{d_str}_{label}"
+        current_shift = {
+            "shift_index": idx,
+            "exam_date": d_str,
+            "exam_shift_raw": exam_shift,
+            "slot": slot,
+            "time_tag": time_tag,
+            "folder_name": folder_name,
+            "start_page": page_no,
+            "paper_1": [],
+            "paper_2": [],
+        }
+        shifts.append(current_shift)
+        current_paper = 1
+        current_section = "General Awareness"
+
+    for pg in all_pages:
+        pno = pg["page"]
+        events = sorted(pg.get("events", []), key=lambda e: e.get("top", 0))
+        cards = sorted(pg.get("cards", []), key=lambda c: c.get("top", 0))
+
+        # Merge events and cards by Y position on this page
+        timeline = [("event", e.get("top", 0), e) for e in events] + [("card", c.get("top", 0), c) for c in cards]
+        timeline.sort(key=lambda x: x[1])
+
+        for kind, _, obj in timeline:
+            if kind == "event":
+                if obj["type"] == "shift":
+                    _start_shift(obj.get("exam_date", ""), obj.get("exam_shift", ""), pno)
+                elif obj["type"] == "section":
+                    sec = _canonical_section(obj.get("section", ""))
+                    current_section = sec
+                    if "qualifying paper" in sec.lower():
+                        current_paper = 2
+            else:
+                if current_shift is None:
+                    _start_shift("Unknown-Date", "Shift 1", pno)
+
+                # Safety guard: if Paper 1 already has >= 80 Qs and Q.1..Q.4 restarts, switch to Paper 2!
+                try:
+                    qn_int = int(re.sub(r"\D", "", str(obj.get("q_num", ""))) or "0")
+                except Exception:
+                    qn_int = 0
+                if current_paper == 1 and len(current_shift["paper_1"]) >= 80 and 1 <= qn_int <= 4:
+                    current_paper = 2
+                    current_section = "Qualifying Paper of Punjabi Language"
+
+                q_item = dict(obj)
+                q_item["section"] = current_section
+                if current_paper == 1:
+                    current_shift["paper_1"].append(q_item)
+                else:
+                    current_shift["paper_2"].append(q_item)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_raw_shifts)), exist_ok=True)
+    with open(out_raw_shifts, "w", encoding="utf-8") as f:
+        json.dump({"total_shifts": len(shifts), "shifts": shifts}, f, ensure_ascii=False, indent=2)
+
+    print(f"🗂️ Split into {len(shifts)} shift(s):")
+    for sh in shifts:
+        print(f"  {sh['folder_name']} (p.{sh['start_page']}): Paper 1 = {len(sh['paper_1'])} Qs | Paper 2 = {len(sh['paper_2'])} Qs")
+
+
+def _format_paper(raw_cards, title, folder_path, is_paper_2=False):
+    # Optional Gemini verification if API key configured
+    if os.environ.get("GEMINI_API_KEY") and raw_cards:
+        prepped = []
+        for c in raw_cards:
+            q_full = f"{c['passage']}\n\n{c['q_text']}" if c.get("passage") else c["q_text"]
+            prepped.append({
+                "section": c.get("section", ""),
+                "q_text": q_full,
+                "options": c.get("options", []),
+                "correct_idx": c.get("correct_idx", -1),
+                "explanation": "",
+            })
+        target_l = ("pa",) if is_paper_2 else ("pa", "en")
+        verified, ai_ok = verify_questions_with_ai(prepped, target_langs=target_l)
+        if ai_ok:
+            for c, v in zip(raw_cards, verified):
+                c["_ai"] = v
+
+    # Batch translate pa -> en for Paper 1 general sections
+    to_translate_indices = []
+    to_translate_texts = []
+    classified = []
+
+    for idx, c in enumerate(raw_cards):
+        q_full = f"{c['passage']}\n\n{c['q_text']}" if c.get("passage") else c["q_text"]
+        opts = list(c.get("options", []))
+        while len(opts) < 4:
+            opts.append("")
+        opts = opts[:4]
+        sec = c.get("section", "General Awareness")
+
+        latin = len(re.findall(r"[A-Za-z]", q_full))
+        gurmukhi = len(re.findall(r"[\u0A00-\u0A7F]", q_full))
+
+        if is_paper_2 or "qualifying" in sec.lower():
+            lang_mode = "pa_only"
+            sec_out = "Punjabi Language (Qualifying)"
+        elif "english" in sec.lower() and "punjabi" in sec.lower():
+            if latin > gurmukhi:
+                lang_mode = "en_only"
+                sec_out = "English Language Skills"
+            else:
+                lang_mode = "pa_only"
+                sec_out = "Punjabi Language Skills"
+        elif "english" in sec.lower():
+            lang_mode = "en_only"
+            sec_out = "English Language Skills"
+        else:
+            lang_mode = "bilingual"
+            sec_out = sec
+
+        entry = {"raw": c, "q_full": q_full, "opts": opts, "lang_mode": lang_mode, "sec": sec_out}
+        classified.append(entry)
+
+        if lang_mode == "bilingual" and not c.get("_ai"):
+            to_translate_indices.append(idx)
+            to_translate_texts.extend([q_full] + opts)
+
+    if to_translate_texts:
+        en_results = translate_bundle(to_translate_texts, target_lang="en", source_lang="pa")
+        cursor = 0
+        for idx in to_translate_indices:
+            blk = en_results[cursor:cursor + 5]
+            cursor += 5
+            classified[idx]["q_en"] = blk[0]
+            classified[idx]["opts_en"] = blk[1:5]
+        save_cache()
+
+    formatted_qs = []
+    flagged = []
+    for num, item in enumerate(classified, start=1):
+        c = item["raw"]
+        opts_orig = item["opts"]
+        q_orig = item["q_full"]
+        c_idx = c.get("correct_idx", -1)
+        c_letter = IDX_TO_LETTER[c_idx] if isinstance(c_idx, int) and 0 <= c_idx <= 3 else "?"
+
+        if not isinstance(c_idx, int) or c_idx < 0 or c_idx > 3:
+            flagged.append({"q": num, "page": c.get("page"), "reason": "missing_tick", "text": q_orig[:120]})
+        if any(not str(o).strip() for o in opts_orig):
+            flagged.append({"q": num, "page": c.get("page"), "reason": "empty_option", "text": q_orig[:120]})
+
+        ai = c.get("_ai") or {}
+        if item["lang_mode"] == "en_only":
+            q_en = ai.get("q_en") or q_orig
+            opts_en = ai.get("opts_en") or opts_orig
+            q_final = q_en
+            opts_final = opts_en
+            text_by_lang = {"en": q_en}
+            opts_by_lang = {"en": opts_en}
+            expl_by_lang = {"en": ""}
+        elif item["lang_mode"] == "pa_only":
+            q_pa = ai.get("q_pa") or q_orig
+            opts_pa = ai.get("opts_pa") or opts_orig
+            q_final = q_pa
+            opts_final = opts_pa
+            text_by_lang = {"pa": q_pa}
+            opts_by_lang = {"pa": opts_pa}
+            expl_by_lang = {"pa": ""}
+        else:
+            q_pa = ai.get("q_pa") or q_orig
+            opts_pa = ai.get("opts_pa") or opts_orig
+            q_en = ai.get("q_en") or item.get("q_en") or q_orig
+            opts_en = ai.get("opts_en") or item.get("opts_en") or opts_orig
+            if has_devanagari(q_pa):
+                q_pa = translate_bundle([q_en], target_lang="pa", source_lang="en")[0]
+            q_final = f"{q_pa} / {q_en}" if q_pa != q_en else q_pa
+            opts_final = [f"{pa} / {en}" if pa != en else pa for pa, en in zip(opts_pa, opts_en)]
+            text_by_lang = {"pa": q_pa, "en": q_en}
+            opts_by_lang = {"pa": opts_pa, "en": opts_en}
+            expl_by_lang = {"pa": "", "en": ""}
+
+        formatted_qs.append({
+            "questionNumber": num,
+            "questionText": q_final,
+            "textByLang": text_by_lang,
+            "options": opts_final,
+            "optionsByLang": opts_by_lang,
+            "correctAnswerIndex": c_idx,
+            "correctAnswerLetter": c_letter,
+            "explanation": "",
+            "explanationByLang": expl_by_lang,
+            "section": item["sec"],
+            "subject": item["sec"],
+            "positiveMarks": 1.0,
+            "negativeMarks": 0.0,
+            "imageUrl": c.get("imageUrl", ""),
+            "optionImages": c.get("optionImages", []),
+            "explanationImageUrl": "",
+        })
+
+    # Compute languages list from formatted_qs
+    langs = []
+    for l_code in ("pa", "en"):
+        if any(l_code in q["textByLang"] for q in formatted_qs):
+            langs.append(l_code)
+    if not langs:
+        langs = ["pa"]
+
+    test_json = {
+        "title": title,
+        "testType": "Previous Year Paper",
+        "folderPath": folder_path,
+        "totalQuestions": len(formatted_qs),
+        "durationMinutes": 120 if not is_paper_2 else 60,
+        "totalMarks": len(formatted_qs),
+        "positiveMarks": 1.0,
+        "negativeMarks": 0.0,
+        "languages": langs,
+        "questions": formatted_qs,
+    }
+    return test_json, flagged
+
+
+def stage_format(raw_shifts_path, out_root, shift_start=1, shift_end=999):
+    with open(raw_shifts_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    shifts = data.get("shifts", [])
+    part2_root = ensure_dir(os.path.join(out_root, "Part 2"))
+    review_items = []
+
+    for sh in shifts:
+        s_idx = sh["shift_index"]
+        if not (shift_start <= s_idx <= shift_end):
+            continue
+        sh_dir = ensure_dir(os.path.join(part2_root, sh["folder_name"]))
+        human_label = f"Punjab Police Constable 2025 ({sh['exam_date']} {sh['slot']} {sh['time_tag']})".strip()
+
+        for p_num, key, is_p2 in ((1, "paper_1", False), (2, "paper_2", True)):
+            cards = sh.get(key, [])
+            if not cards:
+                continue
+            title = f"{human_label} - Paper {p_num}"
+            fpath = f"Competitive / Government & Competitive Exams / Punjab / Punjab Police / Constable 2025 / Part 2 / {sh['folder_name']}"
+            t_json, flagged = _format_paper(cards, title, fpath, is_paper_2=is_p2)
+            out_file = os.path.join(sh_dir, f"Paper {p_num}.json")
+            with open(out_file, "w", encoding="utf-8") as f:
+                json.dump(t_json, f, indent=2, ensure_ascii=False)
+            for fl in flagged:
+                fl["shift"] = sh["folder_name"]
+                fl["paper"] = f"Paper {p_num}.json"
+                review_items.append(fl)
+            print(f"  ✅ {sh['folder_name']}/Paper {p_num}.json -> {len(t_json['questions'])} Qs (flagged={len(flagged)})", flush=True)
+
+    rev_path = os.path.join(out_root, f"needs_review_s{shift_start}_{shift_end}.json")
+    with open(rev_path, "w", encoding="utf-8") as f:
+        json.dump({"flagged": len(review_items), "items": review_items}, f, indent=2, ensure_ascii=False)
+
+
+def stage_package(out_root, zip_path):
+    part2_root = os.path.join(out_root, "Part 2")
+    # Combine partial needs_review files at out_root (keep Part 2/ strictly 30 shift folders only)
+    all_flagged = []
+    for rf in sorted(glob.glob(os.path.join(out_root, "needs_review_s*.json"))):
+        with open(rf, "r", encoding="utf-8") as f:
+            all_flagged.extend(json.load(f).get("items", []))
+        try:
+            os.remove(rf)
+        except Exception:
+            pass
+    with open(os.path.join(out_root, "needs_review.json"), "w", encoding="utf-8") as f:
+        json.dump({"total_flagged": len(all_flagged), "items": all_flagged}, f, indent=2, ensure_ascii=False)
+
+    audit_directory(out_root, min_questions=10, enforce_min_questions=True)
+    update_folder_guide(out_root)
+
+    ensure_dir(os.path.dirname(os.path.abspath(zip_path)))
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for root, dirs, files in os.walk(out_root):
+            dirs.sort()
+            for fname in sorted(files):
+                full_p = os.path.join(root, fname)
+                if os.path.abspath(full_p) == os.path.abspath(zip_path):
+                    continue
+                if fname.startswith("raw_shifts") or fname.endswith(".zip"):
+                    continue
+                arc_p = os.path.relpath(full_p, out_root)
+                zf.write(full_p, arc_p)
+    print(f"📦 Created final ZIP: {zip_path} ({os.path.getsize(zip_path)} bytes)")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stage", required=True, choices=["split", "format", "package", "all"])
+    ap.add_argument("--chunks-dir", default="chunks")
+    ap.add_argument("--raw-shifts", default="raw_shifts.json")
+    ap.add_argument("--out-root", default=None)
+    ap.add_argument("--shift-start", type=int, default=1)
+    ap.add_argument("--shift-end", type=int, default=999)
+    ap.add_argument("--zip-path", default="Punjab_Police_2025_Part2_Tests.zip")
+    args = ap.parse_args()
+
+    out_root = args.out_root or get_final_json_dir()
+    if args.stage in ("split", "all"):
+        stage_split(args.chunks_dir, args.raw_shifts)
+    if args.stage in ("format", "all"):
+        stage_format(args.raw_shifts, out_root, args.shift_start, args.shift_end)
+    if args.stage in ("package", "all"):
+        stage_package(out_root, args.zip_path)
