@@ -96,7 +96,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip -q
-          pip install -q pymupdf pdfplumber pillow requests
+          pip install -q -r requirements.txt
 
       - name: Resolve target PDF(s) & run Universal Test Factory
         env:
