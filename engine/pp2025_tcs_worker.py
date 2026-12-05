@@ -364,39 +364,57 @@ def _detect_mark_clusters(img_rgb):
     """Detect groups of 4 tick/cross option icons (green/red) for borderless TCS cards."""
     w, h = img_rgb.size
     px = img_rgb.load()
-    x0, x1 = int(w * 0.110), int(w * 0.142)
-    lx0, lx1 = int(w * 0.110), int(w * 0.1185)
+    x0, x1 = int(w * 0.098), int(w * 0.144)
     rows = []
     for y in range(int(h * 0.04), int(h * 0.945)):
         g_cnt = r_cnt = 0
+        g_minx = r_minx = x1
         for x in range(x0, x1):
             r, g, b = px[x, y]
             if min(r, g, b) >= 188:
                 continue
             if g > 100 and (g - max(r, b)) > 18:
                 g_cnt += 1
+                if x < g_minx:
+                    g_minx = x
             elif r > 115 and g < 130 and (r - max(g, b)) > 30:
                 r_cnt += 1
-        if g_cnt >= 3 or r_cnt >= 3:
-            # Count dark/colored pixels protruding into the left wrap margin (x=0.110..0.1185)
-            l_cnt = sum(1 for x in range(lx0, lx1) if min(px[x, y]) < 185)
-            rows.append((y, "G" if g_cnt >= r_cnt else "R", l_cnt))
+                if x < r_minx:
+                    r_minx = x
+        if g_cnt >= 2 or r_cnt >= 2:
+            if g_cnt >= r_cnt:
+                rows.append((y, "G", g_minx))
+            else:
+                rows.append((y, "R", r_minx))
 
+    # Build blobs per icon while splitting out wrapped Line-2 text that shifts >=5px left of icon head
     blobs = []
-    for y, kind, l_cnt in rows:
+    for y, kind, r_minx in rows:
         if blobs and y - blobs[-1][1] <= 4 and kind == blobs[-1][2][0]:
-            blobs[-1][1] = y
-            blobs[-1][2].append(kind)
-            blobs[-1][3] = max(blobs[-1][3], l_cnt)
+            b = blobs[-1]
+            # Split away wrapped Line-2 rows (>13px below blob top and shifted leftward >=5px)
+            if (y - b[0]) >= 13 and r_minx <= b[4] - 5:
+                blobs.append([y, y, [kind], r_minx, r_minx])
+            else:
+                b[1] = y
+                b[2].append(kind)
+                if (y - b[0]) <= 12:
+                    b[4] = min(b[4], r_minx)
+                b[3] = min(b[3], r_minx)
         else:
-            blobs.append([y, y, [kind], l_cnt])
+            blobs.append([y, y, [kind], r_minx, r_minx])
 
-    # Drop wrapped 2nd-line option ink whose left margin extends into x=0.110..0.1185
-    marks = [
-        (b[0], b[1], (b[0] + b[1]) // 2, ("G" if b[2].count("G") >= b[2].count("R") else "R"))
-        for b in blobs
-        if (b[1] - b[0]) >= 3 and b[3] < 3
-    ]
+    # Drop wrapped Line-2 blobs directly below same-color icon (gap<=28px and shifted >=5px leftward)
+    marks = []
+    for b in blobs:
+        if (b[1] - b[0]) < 3:
+            continue
+        ymid = (b[0] + b[1]) // 2
+        kind = "G" if b[2].count("G") >= b[2].count("R") else "R"
+        b_xmin = b[4]
+        if marks and kind == marks[-1][3] and (ymid - marks[-1][2]) <= 28 and b_xmin <= marks[-1][4] - 5:
+            continue
+        marks.append((b[0], b[1], ymid, kind, b_xmin))
 
     clusters = []
     i = 0
@@ -405,24 +423,26 @@ def _detect_mark_clusters(img_rgb):
         yboxes = [(marks[i + k][0], marks[i + k][1]) for k in range(4)]
         ks = [marks[i + k][3] for k in range(4)]
         gaps = [ys[k + 1] - ys[k] for k in range(3)]
-        if all(18 <= gp <= 165 for gp in gaps) and ks.count("G") == 1:
+        if all(18 <= gp <= 220 for gp in gaps) and ks.count("G") == 1:
             if i + 4 < len(marks) and (marks[i + 4][2] - ys[3]) < 155 and ks[0] != "G":
                 i += 1
                 continue
-            clusters.append((ys, yboxes, ks.index("G")))
+            mark_x0 = min(marks[i + k][4] for k in range(4))
+            clusters.append((ys, yboxes, ks.index("G"), mark_x0))
             i += 4
             continue
         i += 1
     return clusters
 
 
-def _borderless_card_bounds(mn_img, ys, prev_end):
+def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None):
     """Infer [o0, o1, o2, o3, o4] option row boundaries on borderless TCS cards."""
     w, h = mn_img.size
     px = mn_img.load()
-    y_a = max(prev_end + 4, ys[0] - 110)
-    y_b = min(int(h * 0.945), ys[3] + 90)
-    x_lo, x_hi = int(w * 0.110), int(w * 0.535)  # strictly left of Question ID metadata box
+    y_a = max(prev_end + 4, ys[0] - 150)
+    y_b = min(int(h * 0.945), ys[3] + 130)
+    x_lo_frac = 0.095 if (mark_x0 is not None and mark_x0 < int(w * 0.116)) else 0.110
+    x_lo, x_hi = int(w * x_lo_frac), int(w * 0.535)  # strictly left of Question ID metadata box
 
     sp = []
     for y in range(y_a, y_b):
@@ -543,13 +563,13 @@ def _segment_question_cards(img_rgb, mn_img):
         i += 1
 
     # Detect borderless cards whose green/red option mark clusters are not covered by bordered cards
-    for ys, yboxes, gidx in _detect_mark_clusters(img_rgb):
+    for ys, yboxes, gidx, mark_x0 in _detect_mark_clusters(img_rgb):
         if any(c["o"][0] - 12 <= ys[1] and ys[2] <= c["o"][4] + 12 for c in cards):
             continue
         prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - 12]
         prev_end = (max(prior_o4) + 205) if prior_o4 else int(h * 0.031)
         prev_end = min(prev_end, max(int(h * 0.031), ys[0] - 26))
-        o = _borderless_card_bounds(mn_img, ys, prev_end)
+        o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0)
         cands = [wy for wy in wide_ys if prev_end - 18 <= wy < o[0] - 8]
         card_top = cands[-1] if cands else prev_end
         cards.append({
@@ -560,6 +580,7 @@ def _segment_question_cards(img_rgb, mn_img):
             "correct_idx": gidx,
             "borderless": True,
             "mark_ys": yboxes,
+            "mark_x0": mark_x0,
         })
 
     cards.sort(key=lambda c: c["o"][0])
@@ -577,6 +598,56 @@ def _segment_question_cards(img_rgb, mn_img):
                 c["card_top"] = cands[-1]
 
     return cards, wide_ys
+
+
+def _recognize_punct_opt(mn_img, cleaned_ocr35, sbox_fn, tmp_crop, x0_frac, oy0, oy1, current_txt=""):
+    """Recognize lone punctuation mark options (-, ., ,, !, :, ?, ;) when Tesseract drops/confuses small glyphs."""
+    w, h = mn_img.size
+    px = mn_img.load()
+    x_lo, x_hi = int(w * x0_frac), int(w * 0.28)
+    y_lo, y_hi = max(0, oy0), min(h, oy1)
+    pts = [(x, y) for y in range(y_lo, y_hi) for x in range(x_lo, x_hi) if px[x, y] < 210]
+    if not pts:
+        return current_txt
+    bx0 = min(p[0] for p in pts)
+    bx1 = max(p[0] for p in pts)
+    by0 = min(p[1] for p in pts)
+    by1 = max(p[1] for p in pts)
+    bw = bx1 - bx0 + 1
+    bh = by1 - by0 + 1
+    if bw > 14 or bh > 20:
+        return current_txt
+
+    # Split vertical ink rows into disconnected vertical components (e.g. '!' or ':' has 2 parts)
+    vcomps = []
+    for yy in range(by0, by1 + 1):
+        if any(px[xx, yy] < 215 for xx in range(bx0, bx1 + 1)):
+            if vcomps and vcomps[-1][1] == yy - 1:
+                vcomps[-1][1] = yy
+            else:
+                vcomps.append([yy, yy])
+
+    if len(vcomps) == 2 and bw <= 6:
+        h_top = vcomps[0][1] - vcomps[0][0] + 1
+        h_bot = vcomps[1][1] - vcomps[1][0] + 1
+        if h_top >= max(5, h_bot * 2) and bh >= 8:
+            return "!"
+
+    crop35 = cleaned_ocr35.crop(sbox_fn(max(0, bx0 - 4), max(0, by0 - 4), min(w, bx1 + 4), min(h, by1 + 4)))
+    p10 = _ocr_crop_text(crop35, tmp_crop, lang="eng", psm="10").strip()
+    if len(vcomps) == 2 and bw <= 6:
+        return ";" if p10 == ";" else ":"
+    if bw >= bh + 2 and bh <= 4 and bw >= 4:
+        return "-"
+    if bw <= 4 and bh <= 3:
+        return "."
+    if bw <= 5 and 3 <= bh <= 7 and p10 not in ("!", "?", ":", ";"):
+        return ","
+    if p10 in ("?", "!", ":", ";", "-", ",", "."):
+        return p10
+    if bw <= 4 and bh >= 8 and not current_txt:
+        return "।"
+    return current_txt or p10
 
 
 def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exams_v2/pp2025_part2"):
@@ -717,8 +788,9 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             digits = re.sub(r"\D", "", qnum_txt)
         q_num = digits or ""
 
-        # Bordered cards have vertical table divider at x=0.1065; borderless cards wrap left to 0.109
-        q_x0_frac = 0.106 if card.get("borderless") else 0.108
+        # Bordered cards have vertical table divider at x=0.1065; shifted borderless cards start Q text at 0.082
+        shifted_bl = bool(card.get("borderless") and (card.get("mark_x0") or 9999) < int(w * 0.116))
+        q_x0_frac = 0.080 if shifted_bl else (0.106 if card.get("borderless") else 0.108)
 
         # Question text vs Diagram separation using vertical dark stroke run (>=55px = diagram)
         q_top_2x = q_y0 + 4
@@ -831,7 +903,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                     opts.append(f"Figure {k + 1}")
                     continue
 
-            opt_x0 = 0.109 if card.get("borderless") else 0.138
+            opt_x0 = (0.096 if shifted_bl else 0.109) if card.get("borderless") else 0.138
             opt_x1 = 0.900 if card.get("borderless") else 0.658
             o_box35 = _sbox(int(w * opt_x0), oy0, int(w * opt_x1), oy1)
 
@@ -840,8 +912,10 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                     return im_crop
                 iy0, iy1 = card["mark_ys"][k]
                 bx0, by0 = o_box35[0], o_box35[1]
-                mx0 = max(0, int(round(w * 0.118 * sx)) - bx0)
-                mx1 = min(im_crop.size[0], int(round(w * 0.154 * sx)) - bx0)
+                mask_lo = 0.096 if shifted_bl else 0.118
+                mask_hi = 0.135 if shifted_bl else 0.154
+                mx0 = max(0, int(round(w * mask_lo * sx)) - bx0)
+                mx1 = min(im_crop.size[0], int(round(w * mask_hi * sx)) - bx0)
                 my0 = max(0, int(round((iy0 - 4) * sy)) - by0)
                 my1 = min(im_crop.size[1], int(round((iy1 + 4) * sy)) - by0)
                 if mx1 > mx0 and my1 > my0:
@@ -867,7 +941,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             o_txt_clean = _strip_opt(o_txt)
 
             # Retry pale red/green option text using boost_bw35 and tight-crop --psm 13
-            if not re.search(r"[\u0A00-\u0A7F0-9A-Za-z]", o_txt_clean):
+            if not re.search(r"[\u0A00-\u0A7F0-9A-Za-z?!,;:\-\u0964]", o_txt_clean):
                 b_raw_crop = _mask_mark(boost_bw35.crop(o_box35))
                 b_candidates = [
                     _ocr_crop_text(b_raw_crop, tmp_crop, lang=opt_lang, psm=psm_mode),
@@ -880,7 +954,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                     if opt_lang != "eng" and len(re.findall(r"[A-Za-z]", cand_txt)) > max(8, len(re.findall(r"[\u0A00-\u0A7F]", cand_txt)) * 2):
                         cand_txt = _ocr_crop_text(o_crop, tmp_crop, lang="eng", psm="13")
                     c_clean = _strip_opt(cand_txt)
-                    if re.search(r"[\u0A00-\u0A7F0-9A-Za-z]", c_clean):
+                    if re.search(r"[\u0A00-\u0A7F0-9A-Za-z?!,;:\-\u0964]", c_clean):
                         o_txt_clean = c_clean
                         break
 
@@ -897,10 +971,26 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                     o_txt_clean = p13_clean
 
             o_txt = o_txt_clean
+            punct_x0 = 0.135 if shifted_bl else 0.1525
+            # If option number k+1 leaked without dot (e.g. '1:', '3 ?', '1 ਸਾਈਕਲ', '4_ਨਾਕਾਫ਼ੀ'), re-OCR past label column
+            if re.match(rf"^{k+1}(?:\s+|_|$|[:\?!\-;,\.](?!\d))", o_txt):
+                nn_crop = cleaned_ocr35.crop(_sbox(int(w * punct_x0), oy0, int(w * opt_x1), oy1))
+                nn_txt = _ocr_crop_text(nn_crop, tmp_crop, lang=opt_lang, psm=psm_mode)
+                if not nn_txt.strip():
+                    nn_txt = _ocr_crop_text(_tight_crop(nn_crop), tmp_crop, lang="eng", psm="10")
+                if nn_txt.strip():
+                    o_txt = re.sub(r"\s+", " ", nn_txt).strip()
+                elif len(o_txt) <= 3:
+                    o_txt = ""
+
+            is_punct_q = any(tok in q_text for tok in ("ਡੰਡੀ", "ਵਿਸ਼ਰਾਮ", "ਵਿਰਾਮ", "ਵਿਸਮਿਕ", "ਚਿੰਨ੍ਹ"))
+            if not o_txt or (is_punct_q and (o_txt in ("1", "l", "|", "।") or len(o_txt) <= 2)):
+                o_txt = _recognize_punct_opt(mn_img, cleaned_ocr35, _sbox, tmp_crop, punct_x0, oy0, oy1, current_txt=o_txt)
+
             is_fig_q = any(tok in q_text.lower() for tok in ("ਚਿੱਤਰ", "figure", "placeholder", "icon", "image", "diagram"))
             alnum_only = re.sub(r"[\W_]+", "", o_txt)
             # Detect small UI icons on explicit figure questions (e.g. p.1433) or empty/symbol noise options
-            if (is_fig_q and len(o_txt) <= 10) or (not alnum_only and not re.search(r"[\u0964?!,;:]", o_txt)):
+            if (is_fig_q and len(o_txt) <= 10) or (not alnum_only and not re.search(r"[\u0964?!,;:\-\.]", o_txt)):
                 o_box = _tight_ink_box(mn_img, oy0, oy1, 0.153, 0.56, min_w=16, min_h=16)
                 if o_box:
                     if upload_images and cloud_ready():
@@ -910,10 +1000,6 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                             folder=cloud_folder,
                         )
                     o_txt = f"Figure {k + 1}"
-            if not o_txt and any(tok in q_text for tok in ("ਡੰਡੀ", "ਵਿਸ਼ਰਾਮ")):
-                # Fallback if lone Gurmukhi dandi punctuation stroke was rejected by Tesseract line finder
-                if _tight_ink_box(mn_img, oy0, oy1, 0.145, 0.25, min_w=1, min_h=8):
-                    o_txt = "।"
             opts.append(o_txt)
 
         final_opt_urls = opt_urls if any(opt_urls) else []
