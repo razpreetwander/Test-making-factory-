@@ -62,10 +62,20 @@ def _gh_api(method, path, token, payload=None):
     }
     if data is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read()
-        return json.loads(raw.decode("utf-8")) if raw else {}
+    last_err = None
+    for attempt in range(5):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError:
+            raise
+        except Exception as err:
+            last_err = err
+            if attempt < 4:
+                time.sleep(2 * (attempt + 1))
+    raise last_err
 
 
 def _git_push_with_token(token, branch="main"):
@@ -106,14 +116,17 @@ def _wait_for_latest_run(repo, workflow_file, token, not_before_id=0, timeout_se
     print("⏳ Waiting for GitHub Actions run to register...", flush=True)
     run_id = None
     for _ in range(30):
-        data = _gh_api("GET", f"/repos/{repo}/actions/workflows/{workflow_file}/runs?per_page=5", token)
-        runs = data.get("workflow_runs", [])
-        for r in runs:
-            if r["id"] > not_before_id:
-                run_id = r["id"]
+        try:
+            data = _gh_api("GET", f"/repos/{repo}/actions/workflows/{workflow_file}/runs?per_page=5", token)
+            runs = data.get("workflow_runs", [])
+            for r in runs:
+                if r["id"] > not_before_id:
+                    run_id = r["id"]
+                    break
+            if run_id:
                 break
-        if run_id:
-            break
+        except Exception:
+            pass
         time.sleep(3)
 
     if not run_id:
@@ -122,12 +135,15 @@ def _wait_for_latest_run(repo, workflow_file, token, not_before_id=0, timeout_se
     print(f"🚀 Workflow started! Run ID: {run_id} -> https://github.com/{repo}/actions/runs/{run_id}", flush=True)
     start_ts = time.time()
     while time.time() - start_ts < timeout_sec:
-        run_info = _gh_api("GET", f"/repos/{repo}/actions/runs/{run_id}", token)
-        status = run_info.get("status")
-        conclusion = run_info.get("conclusion")
-        print(f"   Status: {status} (conclusion={conclusion})", flush=True)
-        if status == "completed":
-            return run_info
+        try:
+            run_info = _gh_api("GET", f"/repos/{repo}/actions/runs/{run_id}", token)
+            status = run_info.get("status")
+            conclusion = run_info.get("conclusion")
+            print(f"   Status: {status} (conclusion={conclusion})", flush=True)
+            if status == "completed":
+                return run_info
+        except Exception as err:
+            print(f"   Transient poll error (retrying): {err}", flush=True)
         time.sleep(10)
 
     raise RuntimeError(f"Workflow run {run_id} did not finish within {timeout_sec}s.")

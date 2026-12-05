@@ -53,7 +53,7 @@ jobs:
           total = len(doc)
           doc.close()
           if "${{ github.event.inputs.test_shift1_only }}" == "true":
-              chunks = [{"idx": 0, "start": 1, "end": min(59, total)}]
+              chunks = [{"idx": 0, "start": 1, "end": min(58, total)}]
           else:
               n_jobs = 12
               step = math.ceil(total / n_jobs)

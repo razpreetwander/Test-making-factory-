@@ -53,22 +53,21 @@ def _clean_page_images(img_rgb):
 
 
 def _clean_ocr_image35(img_rgb35):
-    """Create 3.5x smooth anti-aliased grayscale (for crisp Gurmukhi OCR) and high-contrast binary (for gray banners)."""
+    """Create 3.5x smooth grayscale, high-contrast banner binary, and pale-color ink boost image."""
     w, h = img_rgb35.size
     r, g, b = img_rgb35.split()
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
 
     cleaned_ocr = mn.point(lambda p: 255 if p > 192 else max(0, int((p - 15) * 0.9)))
-    draw = ImageDraw.Draw(cleaned_ocr)
-    draw.rectangle((0, 0, w, int(h * 0.044)), fill=255)
-    draw.rectangle((0, int(h * 0.945), w, h), fill=255)
-
     banner_bw = mn.point(lambda p: 255 if p > 205 else 0)
-    draw_b = ImageDraw.Draw(banner_bw)
-    draw_b.rectangle((0, 0, w, int(h * 0.044)), fill=255)
-    draw_b.rectangle((0, int(h * 0.945), w, h), fill=255)
+    boost_bw = mn.point(lambda p: 255 if p > 205 else (0 if p < 165 else int((p - 165) * 6)))
 
-    return cleaned_ocr, banner_bw
+    for im in (cleaned_ocr, banner_bw, boost_bw):
+        draw = ImageDraw.Draw(im)
+        draw.rectangle((0, 0, w, int(h * 0.044)), fill=255)
+        draw.rectangle((0, int(h * 0.945), w, h), fill=255)
+
+    return cleaned_ocr, banner_bw, boost_bw
 
 
 def _ocr_crop_text(crop_img, tmp_path, lang="pan+eng", psm="6"):
@@ -90,7 +89,7 @@ def _ocr_crop_text(crop_img, tmp_path, lang="pan+eng", psm="6"):
 
 
 def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng", psm="6"):
-    """Return (text_lines_joined, max_word_bottom_y_relative_to_unpadded_crop)."""
+    """Return (text_lines_joined, max_word_bottom_y_relative_to_unpadded_crop). Quote-safe TSV split."""
     pad = 24
     padded = ImageOps.expand(crop_img, border=pad, fill=255)
     padded.save(tmp_path, format="PNG")
@@ -99,19 +98,35 @@ def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng", psm="6"):
         capture_output=True,
         text=True,
     )
-    reader = csv.DictReader(io.StringIO(res.stdout), delimiter="\t")
+    tsv_lines = res.stdout.splitlines()
+    if not tsv_lines:
+        return "", 0
+    hdr = tsv_lines[0].split("\t")
+    cidx = {name: i for i, name in enumerate(hdr)}
+    if "text" not in cidx or "left" not in cidx or "top" not in cidx or "height" not in cidx:
+        return "", 0
+
     by_line = {}
     max_bot = 0
-    for row in reader:
-        txt = (row.get("text") or "").strip()
+    for raw_ln in tsv_lines[1:]:
+        cols = raw_ln.split("\t")
+        if len(cols) <= cidx["text"]:
+            continue
+        txt = cols[cidx["text"]].strip()
         if not txt:
             continue
-        k = (int(row["block_num"]), int(row["par_num"]), int(row["line_num"]))
-        left = int(row["left"])
-        top = int(row["top"])
-        bot = top + int(row["height"])
+        try:
+            blk = int(cols[cidx["block_num"]])
+            par = int(cols[cidx["par_num"]])
+            ln = int(cols[cidx["line_num"]])
+            left = int(cols[cidx["left"]])
+            top = int(cols[cidx["top"]])
+            bot = top + int(cols[cidx["height"]])
+        except Exception:
+            continue
         max_bot = max(max_bot, bot)
-        by_line.setdefault(k, []).append((top, left, txt))
+        by_line.setdefault((blk, par, ln), []).append((top, left, txt))
+
     lines = []
     for k in sorted(by_line.keys(), key=lambda key: min(x[0] for x in by_line[key])):
         ws = sorted(by_line[k], key=lambda x: x[1])
@@ -120,28 +135,53 @@ def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng", psm="6"):
     return " ".join(lines).strip(), unpadded_bot
 
 
-def _detect_h_lines(mn_img, x0_frac, x1_frac, min_cover_frac):
+def _detect_h_lines(mn_img, x0_frac, x1_frac, min_ratio=0.975, thresh=242):
+    """Detect uninterrupted horizontal table border lines across [x0_frac..x1_frac]."""
     w, h = mn_img.size
-    px = mn_img.load()
     x0, x1 = int(w * x0_frac), int(w * x1_frac)
-    min_cnt = int(w * min_cover_frac)
+    span_w = max(1, x1 - x0)
+    min_cnt = int(span_w * min_ratio)
+    raw = mn_img.crop((x0, 0, x1, h)).tobytes()
     groups = []
     for y in range(int(h * 0.044), int(h * 0.945)):
-        cnt = 0
-        for x in range(x0, x1, 3):
-            if px[x, y] < 228:
-                cnt += 1
-        if cnt * 3 > min_cnt:
-            if not groups or y - groups[-1][-1] > 6:
+        row = raw[y * span_w : (y + 1) * span_w]
+        if sum(1 for b in row if b < thresh) >= min_cnt:
+            if not groups or y - groups[-1][-1] > 4:
                 groups.append([y, y])
             else:
                 groups[-1][-1] = y
-    out = []
-    for a, b in groups:
-        yc = (a + b) // 2
-        if not out or yc - out[-1] > 12:
-            out.append(yc)
-    return out
+    return [(a + b) // 2 for a, b in groups]
+
+
+def _max_vert_run_y0(mn_img, x0_frac, y0, x1_frac, y1, min_run=40, thresh=175):
+    """Return (max_consecutive_dark_run_px, earliest_page_y0_of_run_ge_min_run) inside region."""
+    w, h = mn_img.size
+    ax0, ax1 = max(0, int(w * x0_frac)), min(w, int(w * x1_frac))
+    ay0, ay1 = max(0, int(y0)), min(h, int(y1))
+    if ax1 - ax0 < 8 or ay1 - ay0 < 8:
+        return 0, None
+    crop = mn_img.crop((ax0, ay0, ax1, ay1))
+    cw, ch = crop.size
+    raw = crop.tobytes()
+    best = 0
+    earliest_y0 = None
+    for xx in range(0, cw, 2):
+        run = 0
+        run_st = 0
+        for yy in range(ch):
+            if raw[yy * cw + xx] < thresh:
+                if run == 0:
+                    run_st = yy
+                run += 1
+                if run > best:
+                    best = run
+                if run >= min_run:
+                    py0 = ay0 + run_st
+                    if earliest_y0 is None or py0 < earliest_y0:
+                        earliest_y0 = py0
+            else:
+                run = 0
+    return best, earliest_y0
 
 
 def _tight_ink_box(mn_img, y0, y1, x0_frac, x1_frac, min_w=28, min_h=28):
@@ -201,21 +241,24 @@ def _is_dark_cover(img_rgb):
 
 
 def _segment_question_cards(img_rgb, mn_img):
-    """Locate every Question Card on the page using wide borders, mid option borders, and green/red marks."""
+    """Locate every Question Card on the page using wide borders, 97.5% solid option borders, and green/red marks."""
     if _is_dark_cover(img_rgb):
         return [], []
     w, h = img_rgb.size
-    wide_ys = _detect_h_lines(mn_img, 0.07, 0.92, 0.72)
-    mid_ys = _detect_h_lines(mn_img, 0.10, 0.63, 0.43)
+    wide_ys = _detect_h_lines(mn_img, 0.07, 0.92, min_ratio=0.96, thresh=242)
+    mid_ys = _detect_h_lines(mn_img, 0.11, 0.64, min_ratio=0.975, thresh=242)
 
     cards = []
-    for i in range(4, len(mid_ys)):
-        next_y = mid_ys[i + 1] if i + 1 < len(mid_ys) else int(h * 0.945)
+    i = 4
+    while i < len(mid_ys):
+        has_next = i + 1 < len(mid_ys)
+        next_y = mid_ys[i + 1] if has_next else int(h * 0.965)
         gap_after = next_y - mid_ys[i]
-        if gap_after >= 150:
+        req_gap = 185 if has_next else 120
+        if gap_after >= req_gap:
             o = mid_ys[i - 4 : i + 1]
             heights = [o[k + 1] - o[k] for k in range(4)]
-            if all(20 <= hh <= 220 for hh in heights):
+            if all(20 <= hh <= 195 for hh in heights):
                 ans_idx = _green_tick_row(img_rgb, o)
                 if ans_idx == -1:
                     # Also check if there are red marks in x: 10.6%..14.2% (profile boxes have 0!)
@@ -231,6 +274,7 @@ def _segment_question_cards(img_rgb, mn_img):
                             break
                     if not has_red:
                         # Candidate profile table (not a question card!)
+                        i += 1
                         continue
 
                 prev_card_end = (cards[-1]["o"][4] + 210) if cards else int(h * 0.044)
@@ -245,6 +289,9 @@ def _segment_question_cards(img_rgb, mn_img):
                     "inner_divs": inner_divs,
                     "correct_idx": ans_idx,
                 })
+                i += 5
+                continue
+        i += 1
     return cards, wide_ys
 
 
@@ -265,7 +312,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
     img_rgb35 = Image.frombytes("RGB", [pix35.width, pix35.height], pix35.samples)
     w35, h35 = img_rgb35.size
     sx, sy = w35 / float(w), h35 / float(h)
-    cleaned_ocr35, banner_bw35 = _clean_ocr_image35(img_rgb35)
+    cleaned_ocr35, banner_bw35, boost_bw35 = _clean_ocr_image35(img_rgb35)
 
     def _sbox(x0, y0, x1, y1):
         ax0 = max(0, min(w35 - 2, int(round(x0 * sx))))
@@ -357,18 +404,23 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
             digits = re.sub(r"\D", "", qnum_txt)
         q_num = digits or ""
 
-        # Question text crop (x: 10.8%..92%, y: q_y0+4 .. o[0]-4) with inset & psm fallback
+        # Question text vs Diagram separation using vertical dark stroke run (>=40px = diagram)
         q_top_2x = q_y0 + 4
         q_bot_2x = max(q_top_2x + 8, o[0] - 4)
-        q_crop = cleaned_ocr35.crop(_sbox(int(w * 0.108), q_top_2x, int(w * 0.92), q_bot_2x))
+        q_run, diag_y0 = _max_vert_run_y0(mn_img, 0.108, q_top_2x, 0.68, q_bot_2x, min_run=40, thresh=175)
+        q_ocr_bot_2x = q_bot_2x
+        if diag_y0 is not None and diag_y0 >= q_top_2x + 14:
+            q_ocr_bot_2x = min(q_bot_2x, max(q_top_2x + 10, diag_y0 - 4))
+
+        q_crop = cleaned_ocr35.crop(_sbox(int(w * 0.108), q_top_2x, int(w * 0.92), q_ocr_bot_2x))
         q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="6")
         if not q_text.strip():
             q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="7")
         if not q_text.strip():
             q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="4")
         if not q_text.strip():
-            qt_top = min(o[0] - 6, q_y0 + 6)
-            qt_bot = max(qt_top + 6, o[0] - 6)
+            qt_top = min(q_ocr_bot_2x - 6, q_y0 + 6)
+            qt_bot = max(qt_top + 6, q_ocr_bot_2x - 2)
             q_crop_tight = cleaned_ocr35.crop(_sbox(int(w * 0.108), qt_top, int(w * 0.92), qt_bot))
             q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="pan+eng", psm="7")
             if not q_text.strip():
@@ -386,11 +438,16 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                 q_text, max_bot35 = q_en_try, bot_en_try
 
         text_bot_rel = max_bot35 / sy
-        # Check for Question Diagram below text_bot_rel inside [q_top_2x + text_bot_rel, o[0]]
-        q_img_url = ""
         abs_text_bot = q_top_2x + text_bot_rel
-        if o[0] - abs_text_bot >= 46:
-            q_diag_box = _tight_ink_box(mn_img, abs_text_bot + 5, o[0] - 4, 0.108, 0.64, min_w=36, min_h=36)
+        q_img_url = ""
+        diag_y_lo = None
+        if diag_y0 is not None:
+            diag_y_lo = max(q_top_2x, diag_y0 - 6)
+        elif o[0] - abs_text_bot >= 46:
+            diag_y_lo = abs_text_bot + 5
+
+        if diag_y_lo is not None and o[0] - diag_y_lo >= 36:
+            q_diag_box = _tight_ink_box(mn_img, diag_y_lo, o[0] - 4, 0.108, 0.64, min_w=36, min_h=36)
             if q_diag_box and upload_images and cloud_ready():
                 q_img_url = upload_bytes(
                     _crop_png_bytes(cleaned_rgb, q_diag_box),
@@ -398,26 +455,54 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                     folder="ace_exams_v2/pp2025_part2",
                 )
 
-        # Extract 4 Options individually (x: 13.8%..65.8%) from 3.5x crop
+        # Extract 4 Options individually (x: 13.8%..65.8%) with Figure detector + pale-color boost fallback
         opt_lang = "eng" if is_eng_q else "pan+eng"
         opts = []
         opt_urls = ["", "", "", ""]
         for k in range(4):
             oy0, oy1 = o[k] + 3, o[k + 1] - 3
             row_h = oy1 - oy0
-            o_crop = cleaned_ocr35.crop(_sbox(int(w * 0.138), oy0, int(w * 0.658), oy1))
+            opt_run, _ = _max_vert_run_y0(mn_img, 0.153, oy0, 0.56, oy1, min_run=32, thresh=175)
+            if opt_run >= 32:
+                o_box = _tight_ink_box(mn_img, oy0, oy1, 0.153, 0.56, min_w=26, min_h=26)
+                if o_box:
+                    if upload_images and cloud_ready():
+                        opt_urls[k] = upload_bytes(
+                            _crop_png_bytes(cleaned_rgb, o_box),
+                            filename=f"p{pno}_c{c_idx+1}_opt{k+1}.png",
+                            folder="ace_exams_v2/pp2025_part2",
+                        )
+                    opts.append(f"Figure {k + 1}")
+                    continue
+
+            o_box35 = _sbox(int(w * 0.138), oy0, int(w * 0.658), oy1)
+            o_crop = cleaned_ocr35.crop(o_box35)
             psm_mode = "7" if row_h <= 46 else "6"
+            alt_psm = "6" if psm_mode == "7" else "7"
             o_txt = _ocr_crop_text(o_crop, tmp_crop, lang=opt_lang, psm=psm_mode)
             if not o_txt.strip():
-                alt_psm = "6" if psm_mode == "7" else "7"
                 o_txt = _ocr_crop_text(o_crop, tmp_crop, lang=opt_lang, psm=alt_psm)
-            # If option looks mostly Latin while opt_lang was pan+eng, retry with eng
             if opt_lang != "eng" and len(re.findall(r"[A-Za-z]", o_txt)) > max(8, len(re.findall(r"[\u0A00-\u0A7F]", o_txt)) * 2):
                 o_txt = _ocr_crop_text(o_crop, tmp_crop, lang="eng", psm=psm_mode)
-            o_txt = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«])*\s*[1-4][\.\-\)\s]+", "", o_txt).strip()
-            o_txt = re.sub(r"\s+", " ", o_txt).strip()
 
-            # If empty or non-alphanumeric symbol noise, check for Option Figure!
+            o_txt_clean = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«])*\s*[1-4][\.\-\)\s]+", "", o_txt).strip()
+            o_txt_clean = re.sub(r"\s+", " ", o_txt_clean).strip()
+
+            # Retry pale red/green option text using high-contrast boost_bw35 if empty or just marker left!
+            if not re.search(r"[\u0A00-\u0A7F0-9A-Za-z]", o_txt_clean):
+                b_crop = boost_bw35.crop(o_box35)
+                b_txt = _ocr_crop_text(b_crop, tmp_crop, lang=opt_lang, psm=psm_mode)
+                if not b_txt.strip():
+                    b_txt = _ocr_crop_text(b_crop, tmp_crop, lang=opt_lang, psm=alt_psm)
+                if opt_lang != "eng" and len(re.findall(r"[A-Za-z]", b_txt)) > max(8, len(re.findall(r"[\u0A00-\u0A7F]", b_txt)) * 2):
+                    b_txt = _ocr_crop_text(b_crop, tmp_crop, lang="eng", psm=psm_mode)
+                b_clean = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«])*\s*[1-4][\.\-\)\s]+", "", b_txt).strip()
+                b_clean = re.sub(r"\s+", " ", b_clean).strip()
+                if re.search(r"[\u0A00-\u0A7F0-9A-Za-z]", b_clean):
+                    o_txt_clean = b_clean
+
+            o_txt = o_txt_clean
+            # Fallback Option Figure check if still empty or non-alnum symbol noise
             alnum_only = re.sub(r"[\W_]+", "", o_txt)
             if not alnum_only or (len(o_txt) <= 2 and not alnum_only.isalnum() and not re.search(r"[\u0A00-\u0A7F0-9A-Za-z]", o_txt)):
                 o_box = _tight_ink_box(mn_img, oy0, oy1, 0.153, 0.56, min_w=26, min_h=26)
@@ -443,6 +528,17 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
             "imageUrl": q_img_url,
             "optionImages": final_opt_urls,
         })
+
+    # Scan trailing area below last card for next Section banner (e.g. Mental Ability banner at bottom of page!)
+    tail_top = (cards[-1]["o"][4] + 205) if cards else int(h * 0.044)
+    tail_bot = int(h * 0.945)
+    if tail_bot - tail_top >= 24:
+        tail_crop = banner_bw35.crop(_sbox(int(w * 0.06), tail_top, int(w * 0.84), tail_bot))
+        t_txt = _ocr_crop_text(tail_crop, tmp_crop, lang="eng", psm="6")
+        for bln in t_txt.splitlines():
+            m_sec = sec_re.search(bln)
+            if m_sec:
+                events.append({"type": "section", "page": pno, "top": tail_top, "section": m_sec.group(1).strip()})
 
     try:
         if os.path.exists(tmp_crop):
