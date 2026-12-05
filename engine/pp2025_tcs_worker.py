@@ -21,7 +21,10 @@ import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
 
-import fitz
+try:
+    import fitz
+except ImportError:
+    fitz = None
 from PIL import Image, ImageChops, ImageDraw
 
 KIT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
