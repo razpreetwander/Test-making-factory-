@@ -53,21 +53,54 @@ def _clean_page_images(img_rgb):
 
 
 def _clean_ocr_image35(img_rgb35):
-    """Create 3.5x smooth grayscale, high-contrast banner binary, and pale-color ink boost image."""
+    """Create 3.5x option OCR, banner binary, ink boost, and pink-erased neutral grayscale for Gurmukhi/profile OCR."""
     w, h = img_rgb35.size
     r, g, b = img_rgb35.split()
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
+    pink_diff = ImageChops.subtract(r, ImageChops.lighter(g, b))
 
-    cleaned_ocr = mn.point(lambda p: 255 if p > 200 else max(0, int((p - 25) * 1.0)))
-    banner_bw = mn.point(lambda p: 255 if p > 205 else 0)
-    boost_bw = mn.point(lambda p: 255 if p > 205 else (0 if p < 165 else int((p - 165) * 6)))
+    # Neutral OCR (black/gray text: questions, Q.N, passages, profile boxes): strip all pinkish watermark, stretch 30..224
+    pink_mask_all = pink_diff.point(lambda d: 255 if d > 13 else 0)
+    mn_no_pink = ImageChops.lighter(mn, pink_mask_all)
+    neutral_ocr = mn_no_pink.point(lambda p: 255 if p > 224 else max(0, min(255, int((p - 30) * 255 / 194))))
 
-    for im in (cleaned_ocr, banner_bw, boost_bw):
+    # Option OCR (supports dark red/green option text while wiping bright pale pink watermark)
+    wm_opt = ImageChops.darker(
+        pink_diff.point(lambda d: 255 if d > 15 else 0),
+        ImageChops.darker(
+            r.point(lambda v: 255 if v >= 218 else 0),
+            mn.point(lambda p: 255 if p >= 182 else 0),
+        ),
+    )
+    mn_opt = ImageChops.lighter(mn, wm_opt)
+    cleaned_ocr = mn_opt.point(lambda p: 255 if p > 218 else max(0, min(255, int((p - 25) * 255 / 193))))
+
+    banner_bw = mn_no_pink.point(lambda p: 255 if p > 215 else 0)
+    boost_bw = mn_opt.point(lambda p: 255 if p > 218 else (0 if p < 165 else int((p - 165) * 4.5)))
+
+    for im in (cleaned_ocr, banner_bw, boost_bw, neutral_ocr):
         draw = ImageDraw.Draw(im)
         draw.rectangle((0, 0, w, int(h * 0.032)), fill=255)
         draw.rectangle((0, int(h * 0.945), w, h), fill=255)
 
-    return cleaned_ocr, banner_bw, boost_bw
+    return cleaned_ocr, banner_bw, boost_bw, neutral_ocr
+
+
+def _strip_table_lines(gray_img):
+    """Erase long horizontal & vertical grid lines from bordered Profile Boxes before Tesseract OCR."""
+    im = gray_img.copy()
+    w, h = im.size
+    px = im.load()
+    draw = ImageDraw.Draw(im)
+    h_thresh = max(10, int((w * 0.5) * 0.55))
+    v_thresh = max(10, int((h * 0.5) * 0.35))
+    for y in range(h):
+        if sum(1 for x in range(0, w, 2) if px[x, y] < 220) >= h_thresh:
+            draw.line((0, y, w, y), fill=255)
+    for x in range(w):
+        if sum(1 for y in range(0, h, 2) if px[x, y] < 220) >= v_thresh:
+            draw.line((x, 0, x, h), fill=255)
+    return im
 
 
 def _tight_crop(gray_img):
@@ -95,9 +128,10 @@ def _ocr_crop_text(crop_img, tmp_path, lang="pan+eng", psm="6"):
     return "\n".join(lines)
 
 
-def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng", psm="6"):
-    """Return (text_lines_joined, max_word_bottom_y_relative_to_unpadded_crop). Quote-safe TSV split."""
+def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng", psm="6", return_words=False):
+    """Return (text, max_word_bottom_y[, words_list]) relative to unpadded crop_img. Quote-safe TSV split."""
     pad = 24
+    cw, ch = crop_img.size
     padded = ImageOps.expand(crop_img, border=pad, fill=255)
     padded.save(tmp_path, format="PNG")
     res = subprocess.run(
@@ -107,11 +141,11 @@ def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng", psm="6"):
     )
     tsv_lines = res.stdout.splitlines()
     if not tsv_lines:
-        return "", 0
+        return ("", 0, []) if return_words else ("", 0)
     hdr = tsv_lines[0].split("\t")
     cidx = {name: i for i, name in enumerate(hdr)}
     if "text" not in cidx or "left" not in cidx or "top" not in cidx or "height" not in cidx:
-        return "", 0
+        return ("", 0, []) if return_words else ("", 0)
 
     by_line = {}
     max_bot = 0
@@ -128,18 +162,91 @@ def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng", psm="6"):
             ln = int(cols[cidx["line_num"]])
             left = int(cols[cidx["left"]])
             top = int(cols[cidx["top"]])
+            wid = int(cols[cidx["width"]]) if "width" in cidx else 24
             bot = top + int(cols[cidx["height"]])
         except Exception:
             continue
         max_bot = max(max_bot, bot)
-        by_line.setdefault((blk, par, ln), []).append((top, left, txt))
+        by_line.setdefault((blk, par, ln), []).append((top, left, txt, wid, bot))
 
     lines = []
+    words_out = []
     for k in sorted(by_line.keys(), key=lambda key: min(x[0] for x in by_line[key])):
         ws = sorted(by_line[k], key=lambda x: x[1])
         lines.append(" ".join(x[2] for x in ws).strip())
+        for tp, lf, tx, wd, bt in ws:
+            words_out.append({
+                "text": tx,
+                "box": (max(0, lf - pad), max(0, tp - pad), min(cw, lf + wd - pad), min(ch, bt - pad)),
+            })
     unpadded_bot = max(0, max_bot - pad) if max_bot > 0 else 0
-    return " ".join(lines).strip(), unpadded_bot
+    full_txt = " ".join(lines).strip()
+    return (full_txt, unpadded_bot, words_out) if return_words else (full_txt, unpadded_bot)
+
+
+_KEEP_EN_TOKENS = frozenset({
+    "km", "cm", "mm", "kg", "gm", "mg", "ml", "hr", "min", "sec", "am", "pm", "vs",
+    "no", "id", "ms", "gst", "gdp", "cpu", "gpu", "ram", "rom", "usb", "pdf", "url",
+    "http", "https", "html", "sql", "ai", "it", "gk", "pufa", "dna", "rna", "ph",
+    "tv", "fm", "led", "lcd", "atm", "otp", "sms", "sim", "co", "so", "h2o", "co2",
+    "mid", "term", "help", "word", "excel", "powerpoint", "project", "sanjay",
+    "she", "box", "wifi", "wi", "fi",
+})
+
+
+def _rescue_latin_words_in_pan(crop_img, words_list, tmp_path):
+    """Re-OCR isolated non-English Latin hallucination tokens inside heavy-Gurmukhi text using pure lang='pan'."""
+    if not words_list:
+        return ""
+    cw, ch = crop_img.size
+    # Mark indices belonging to genuine contiguous multi-word English clauses (>=3 Latin words & >=14 letters)
+    in_eng_clause = set()
+    n = len(words_list)
+    run = []
+    for idx, wobj in enumerate(words_list + [{"text": "ੳ"}]):
+        tx = wobj["text"]
+        if idx < n and not re.search(r"[\u0A00-\u0A7F]", tx):
+            run.append(idx)
+        else:
+            alpha_cnt = sum(1 for ri in run if re.search(r"[A-Za-z]{2,}", words_list[ri]["text"]))
+            lat_chars = sum(len(re.findall(r"[A-Za-z]", words_list[ri]["text"])) for ri in run)
+            if alpha_cnt >= 3 and lat_chars >= 14:
+                in_eng_clause.update(run)
+            run = []
+
+    repaired = []
+    for idx, wobj in enumerate(words_list):
+        tok = wobj["text"]
+        if idx in in_eng_clause or re.search(r"[\u0A00-\u0A7F]", tok) or not re.search(r"[A-Za-z]", tok):
+            repaired.append(tok)
+            continue
+        m_wrap = re.match(r"^([^A-Za-z0-9]*)([A-Za-z0-9]+)([^A-Za-z0-9]*)$", tok)
+        if not m_wrap:
+            repaired.append(tok)
+            continue
+        pre, core, post = m_wrap.groups()
+        if core.isdigit() or core.lower() in _KEEP_EN_TOKENS:
+            repaired.append(tok)
+            continue
+        is_noise_shape = (
+            re.match(r"^[a-z]{2,5}$", core)
+            or re.match(r"^[A-Z][a-z]{1,4}$", core)
+            or re.match(r"^[0-9]+[A-Za-z]{2,5}[A-Za-z0-9]*$", core)
+            or (core == "I" and pre == "" and post == "")
+        )
+        if not is_noise_shape:
+            repaired.append(tok)
+            continue
+        bx0, by0, bx1, by1 = wobj["box"]
+        wcrop = crop_img.crop((max(0, bx0 - 10), max(0, by0 - 8), min(cw, bx1 + 10), min(ch, by1 + 8)))
+        pa_tok = _ocr_crop_text(wcrop, tmp_path, lang="pan", psm="8").replace("\n", " ").strip()
+        if pa_tok and re.search(r"[\u0A00-\u0A7F]", pa_tok) and not re.search(r"[A-Za-z]", pa_tok):
+            repaired.append(f"{pre}{pa_tok}{post}")
+        elif core == "I" and idx == n - 1 and not post:
+            repaired.append("।")
+        else:
+            repaired.append(tok)
+    return re.sub(r"\s+", " ", " ".join(repaired)).strip()
 
 
 def _detect_h_lines(mn_img, x0_frac, x1_frac, min_ratio=0.975, thresh=242):
@@ -483,7 +590,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
     img_rgb35 = Image.frombytes("RGB", [pix35.width, pix35.height], pix35.samples)
     w35, h35 = img_rgb35.size
     sx, sy = w35 / float(w), h35 / float(h)
-    cleaned_ocr35, banner_bw35, boost_bw35 = _clean_ocr_image35(img_rgb35)
+    cleaned_ocr35, banner_bw35, boost_bw35, neutral_ocr35 = _clean_ocr_image35(img_rgb35)
 
     def _sbox(x0, y0, x1, y1):
         ax0 = max(0, min(w35 - 2, int(round(x0 * sx))))
@@ -499,17 +606,39 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
     # Check top profile box if page has Exam Date / Exam Shift (always above first card when first card starts low)
     first_card_top = cards[0]["card_top"] if cards else int(h * 0.90)
     if first_card_top > int(h * 0.45):
-        prof_box = _sbox(int(w * 0.06), int(h * 0.14), int(w * 0.65), min(first_card_top - 4, int(h * 0.65)))
-        prof_txt = _ocr_crop_text(cleaned_ocr35.crop(prof_box), tmp_crop, lang="eng", psm="6")
+        prof_box = _sbox(int(w * 0.06), int(h * 0.14), int(w * 0.78), min(first_card_top - 4, int(h * 0.66)))
+        prof_clean = _strip_table_lines(neutral_ocr35.crop(prof_box))
+        prof_txt = _ocr_crop_text(prof_clean, tmp_crop, lang="eng", psm="6")
         m_date = re.search(r"Exam\s*Date\s*[:\-]?\s*([0-9OlI/\-\.]{6,14})", prof_txt, re.I)
         m_shift = re.search(r"Exam\s*Shift\s*[:\-]?\s*([^\n]+)", prof_txt, re.I)
-        if m_date or m_shift:
+        if not m_date or not m_shift:
+            prof_txt2 = _ocr_crop_text(prof_clean, tmp_crop, lang="eng", psm="4")
+            if not m_date:
+                m_date = re.search(r"Exam\s*Date\s*[:\-]?\s*([0-9OlI/\-\.]{6,14})", prof_txt2, re.I)
+            if not m_shift:
+                m_shift = re.search(r"Exam\s*Shift\s*[:\-]?\s*([^\n]+)", prof_txt2, re.I)
+            prof_txt = prof_txt + "\n" + prof_txt2
+        ex_date = m_date.group(1).strip() if m_date else ""
+        ex_shift = m_shift.group(1).strip() if m_shift else ""
+        if not ex_date or not ex_shift:
+            # Column 2 direct scan for bare DD/MM/YYYY date and HH:MM AM - HH:MM PM shift window
+            col2_clean = _strip_table_lines(neutral_ocr35.crop(_sbox(int(w * 0.244), int(h * 0.18), int(w * 0.78), min(first_card_top - 4, int(h * 0.42)))))
+            col2_txt = _ocr_crop_text(col2_clean, tmp_crop, lang="eng", psm="6")
+            if not ex_date:
+                md2 = re.search(r"\b(\d{1,2}\s*[/\-\.]\s*\d{1,2}\s*[/\-\.]\s*20\d{2})\b", col2_txt) or re.search(r"\b(\d{1,2}\s*[/\-\.]\s*\d{1,2}\s*[/\-\.]\s*20\d{2})\b", prof_txt)
+                if md2:
+                    ex_date = md2.group(1).strip()
+            if not ex_shift:
+                ms2 = re.search(r"(\d{1,2}\s*[:\.]?\s*\d{2}\s*(?:AM|PM)\s*[-–—=to ]+\s*\d{1,2}\s*[:\.]?\s*\d{2}\s*(?:AM|PM))", col2_txt + "\n" + prof_txt, re.I)
+                if ms2:
+                    ex_shift = ms2.group(1).strip()
+        if ex_date or ex_shift:
             events.append({
                 "type": "shift",
                 "page": pno,
                 "top": int(h * 0.15),
-                "exam_date": m_date.group(1).strip() if m_date else "",
-                "exam_shift": m_shift.group(1).strip() if m_shift else "",
+                "exam_date": ex_date,
+                "exam_shift": ex_shift,
             })
 
     sec_re = re.compile(
@@ -556,22 +685,29 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                         subq_idx = di
                         break
             if subq_idx is not None and subq_idx > 0:
-                comp_crop = cleaned_ocr35.crop(_sbox(int(w * 0.106), comp_top + 3, int(w * 0.92), inner[subq_idx - 1] - 3))
-                passage = _ocr_crop_text(comp_crop, tmp_crop, lang="pan+eng", psm="6").strip()
-                passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", passage, flags=re.I).strip()
+                comp_crop = neutral_ocr35.crop(_sbox(int(w * 0.106), comp_top + 3, int(w * 0.92), inner[subq_idx - 1] - 3))
+                passage, _, p_words = _ocr_crop_tsv_bottom(comp_crop, tmp_crop, lang="pan+eng", psm="6", return_words=True)
+                if len(re.findall(r"[\u0A00-\u0A7F]", passage)) >= 12 and re.search(r"[A-Za-z]", passage):
+                    passage = _rescue_latin_words_in_pan(comp_crop, p_words, tmp_crop) or passage
+                passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", passage.strip(), flags=re.I).strip()
                 q_y0 = inner[subq_idx]
             elif len(inner) >= 1 and inner[0] - card_top > 55:
-                comp_crop = cleaned_ocr35.crop(_sbox(int(w * 0.106), card_top + 3, int(w * 0.92), inner[0] - 3))
-                passage = _ocr_crop_text(comp_crop, tmp_crop, lang="pan+eng", psm="6").strip()
-                passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", passage, flags=re.I).strip()
+                comp_crop = neutral_ocr35.crop(_sbox(int(w * 0.106), card_top + 3, int(w * 0.92), inner[0] - 3))
+                passage, _, p_words = _ocr_crop_tsv_bottom(comp_crop, tmp_crop, lang="pan+eng", psm="6", return_words=True)
+                if len(re.findall(r"[\u0A00-\u0A7F]", passage)) >= 12 and re.search(r"[A-Za-z]", passage):
+                    passage = _rescue_latin_words_in_pan(comp_crop, p_words, tmp_crop) or passage
+                passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", passage.strip(), flags=re.I).strip()
                 q_y0 = inner[-1] if inner[-1] < o[0] - 25 else inner[0]
 
-        # Question number crop (x: 6.4%..10.5%) — empty if unreadable, never fake c_idx+1
-        qnum_crop = cleaned_ocr35.crop(_sbox(int(w * 0.064), q_y0 + 3, int(w * 0.105), min(o[0] - 2, q_y0 + 75)))
+        # Question number crop (x: 7.7%..10.55% — strictly right of inner vertical border at x=7.3%)
+        qnum_crop = neutral_ocr35.crop(_sbox(int(w * 0.077), q_y0 + 3, int(w * 0.1055), min(o[0] - 2, q_y0 + 75)))
         qnum_txt = _ocr_crop_text(qnum_crop, tmp_crop, lang="eng", psm="6")
         digits = re.sub(r"\D", "", qnum_txt)
         if not digits:
             qnum_txt = _ocr_crop_text(qnum_crop, tmp_crop, lang="eng", psm="7")
+            digits = re.sub(r"\D", "", qnum_txt)
+        if not digits:
+            qnum_txt = _ocr_crop_text(_tight_crop(qnum_crop), tmp_crop, lang="eng", psm="8")
             digits = re.sub(r"\D", "", qnum_txt)
         q_num = digits or ""
 
@@ -587,28 +723,30 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             q_ocr_bot_2x = min(q_bot_2x, max(q_top_2x + 10, diag_y0 - 4))
 
         q_box35 = _sbox(int(w * q_x0_frac), q_top_2x, int(w * 0.92), q_ocr_bot_2x)
-        q_crop = cleaned_ocr35.crop(q_box35)
-        q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="6")
+        q_crop = neutral_ocr35.crop(q_box35)
+        q_words_img = q_crop
+        q_text, max_bot35, q_words = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="6", return_words=True)
         if not q_text.strip():
-            q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="7")
+            q_text, max_bot35, q_words = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="7", return_words=True)
         if not q_text.strip():
-            q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="4")
+            q_text, max_bot35, q_words = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="pan+eng", psm="4", return_words=True)
         if not q_text.strip():
             qt_top = min(q_ocr_bot_2x - 6, q_y0 + 6)
             qt_bot = max(qt_top + 6, q_ocr_bot_2x - 2)
-            q_crop_tight = cleaned_ocr35.crop(_sbox(int(w * q_x0_frac), qt_top, int(w * 0.92), qt_bot))
-            q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="pan+eng", psm="7")
+            q_crop_tight = neutral_ocr35.crop(_sbox(int(w * q_x0_frac), qt_top, int(w * 0.92), qt_bot))
+            q_words_img = q_crop_tight
+            q_text, max_bot35, q_words = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="pan+eng", psm="7", return_words=True)
             if not q_text.strip():
-                q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="eng", psm="7")
+                q_text, max_bot35, q_words = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="eng", psm="7", return_words=True)
 
         # Rescue empty single-line or sparse questions via tight-crop --psm 13 / --psm 11 / boost / raw35
         if not q_text.strip():
             full_box35 = _sbox(int(w * q_x0_frac), q_top_2x, int(w * 0.92), q_bot_2x)
             for cand_im, psm_c in (
-                (_tight_crop(cleaned_ocr35.crop(q_box35)), "13"),
+                (_tight_crop(neutral_ocr35.crop(q_box35)), "13"),
                 (_tight_crop(boost_bw35.crop(q_box35)), "13"),
                 (_tight_crop(img_rgb35.crop(q_box35).convert("L")), "13"),
-                (cleaned_ocr35.crop(full_box35), "11"),
+                (neutral_ocr35.crop(full_box35), "11"),
                 (boost_bw35.crop(full_box35), "6"),
                 (img_rgb35.crop(full_box35).convert("L"), "6"),
             ):
@@ -616,24 +754,28 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 if t_try.strip():
                     q_text = re.sub(r"\s+", " ", t_try).strip()
                     max_bot35 = 0
+                    q_words = []
                     break
 
         # Rescue dropped Line-1 (e.g. Page 12 Q26) when a >=34px box yields suspiciously short <36 char text
         if diag_y0 is None and (q_ocr_bot_2x - q_top_2x) >= 34 and len(q_text.strip()) < 36:
-            q_raw_txt, raw_bot = _ocr_crop_tsv_bottom(img_rgb35.crop(q_box35).convert("L"), tmp_crop, lang="pan+eng", psm="6")
+            q_raw_im = img_rgb35.crop(q_box35).convert("L")
+            q_raw_txt, raw_bot, raw_words = _ocr_crop_tsv_bottom(q_raw_im, tmp_crop, lang="pan+eng", psm="6", return_words=True)
             if len(q_raw_txt.strip()) >= max(len(q_text.strip()) + 15, 38):
-                q_text, max_bot35 = q_raw_txt, raw_bot
+                q_text, max_bot35, q_words, q_words_img = q_raw_txt, raw_bot, raw_words, q_raw_im
 
-        # If Latin dominates Gurmukhi, re-OCR with pure eng for razor-sharp English
+        # Only switch to pure eng when Gurmukhi script is absent (never wipe mixed English-Gurmukhi questions)
         latin = len(re.findall(r"[A-Za-z]", q_text))
         gurmukhi = len(re.findall(r"[\u0A00-\u0A7F]", q_text))
-        is_eng_q = latin > max(15, gurmukhi * 2)
+        is_eng_q = gurmukhi <= 1 and latin > 15
         if is_eng_q:
             q_en_try, bot_en_try = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="eng", psm="6")
             if not q_en_try.strip():
                 q_en_try, bot_en_try = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="eng", psm="7")
             if q_en_try.strip():
                 q_text, max_bot35 = q_en_try, bot_en_try
+        elif gurmukhi >= 12 and latin > 0 and q_words:
+            q_text = _rescue_latin_words_in_pan(q_words_img, q_words, tmp_crop) or q_text
 
         # Split borderless Comprehension + SubQuestion No blocks when inner horizontal borders are absent
         if not passage and re.search(r"Sub\s*Question", q_text, re.I):
@@ -693,9 +835,9 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 iy0, iy1 = card["mark_ys"][k]
                 bx0, by0 = o_box35[0], o_box35[1]
                 mx0 = max(0, int(round(w * 0.118 * sx)) - bx0)
-                mx1 = min(im_crop.size[0], int(round(w * 0.141 * sx)) - bx0)
-                my0 = max(0, int(round((iy0 - 3) * sy)) - by0)
-                my1 = min(im_crop.size[1], int(round((iy1 + 3) * sy)) - by0)
+                mx1 = min(im_crop.size[0], int(round(w * 0.154 * sx)) - bx0)
+                my0 = max(0, int(round((iy0 - 4) * sy)) - by0)
+                my1 = min(im_crop.size[1], int(round((iy1 + 4) * sy)) - by0)
                 if mx1 > mx0 and my1 > my0:
                     out_im = im_crop.copy()
                     ImageDraw.Draw(out_im).rectangle((mx0, my0, mx1, my1), fill=255)

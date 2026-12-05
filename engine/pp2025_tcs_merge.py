@@ -33,6 +33,8 @@ def _clean_date(raw_date):
         d, mo, y = int(m.group(1)), int(m.group(2)), m.group(3)
         if len(y) == 2:
             y = "20" + y
+        if y == "2026":
+            y = "2025"
         return f"{d:02d}-{mo:02d}-{y}"
     return re.sub(r"[^A-Za-z0-9-]+", "-", s).strip("-") or "Unknown-Date"
 
@@ -305,12 +307,14 @@ def _format_paper(raw_cards, title, folder_path, is_paper_2=False):
 
         latin = len(re.findall(r"[A-Za-z]", q_full))
         gurmukhi = len(re.findall(r"[\u0A00-\u0A7F]", q_full))
+        opt_lat = sum(len(re.findall(r"[A-Za-z]", oo)) for oo in opts)
+        opt_pa = sum(len(re.findall(r"[\u0A00-\u0A7F]", oo)) for oo in opts)
 
         if is_paper_2 or "qualifying" in sec.lower():
             lang_mode = "pa_only"
             sec_out = "Punjabi Language (Qualifying)"
         elif "english" in sec.lower() and "punjabi" in sec.lower():
-            if latin > gurmukhi:
+            if (latin + opt_lat) > (gurmukhi + opt_pa):
                 lang_mode = "en_only"
                 sec_out = "English Language Skills"
             else:
