@@ -169,12 +169,63 @@ def _latest_run_id(repo, workflow_file, token):
         return 0
 
 
+def ensure_release_and_upload_asset(repo, tag, file_path, token):
+    """Create (or reuse) a GitHub Release and upload a large (>95MB) file via streaming."""
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "antigem-test-factory",
+    }
+    try:
+        rel = _gh_api("GET", f"/repos/{repo}/releases/tags/{tag}", token)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            rel = _gh_api(
+                "POST",
+                f"/repos/{repo}/releases",
+                token,
+                payload={"tag_name": tag, "name": f"Factory Input ({tag})", "prerelease": True},
+            )
+        else:
+            raise
+
+    asset_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(file_path))
+    for existing in rel.get("assets", []):
+        if existing.get("name") == asset_name and existing.get("size") == os.path.getsize(file_path):
+            print(f"♻️ Release asset already uploaded: {existing['browser_download_url']}", flush=True)
+            return existing["browser_download_url"]
+        if existing.get("name") == asset_name:
+            _gh_api("DELETE", f"/repos/{repo}/releases/assets/{existing['id']}", token)
+
+    import requests as _req
+    size_mb = os.path.getsize(file_path) / (1024 * 1024)
+    print(f"⬆️ Streaming {asset_name} ({size_mb:.1f} MB) to GitHub Release '{tag}'...", flush=True)
+    up_url = f"https://uploads.github.com/repos/{repo}/releases/{rel['id']}/assets?name={urllib.parse.quote(asset_name)}"
+    up_headers = dict(headers)
+    up_headers["Content-Type"] = "application/pdf"
+    up_headers["Content-Length"] = str(os.path.getsize(file_path))
+    with open(file_path, "rb") as fh:
+        resp = _req.post(up_url, headers=up_headers, data=fh, timeout=600)
+    resp.raise_for_status()
+    dl_url = resp.json()["browser_download_url"]
+    print(f"✅ Uploaded release asset: {dl_url}", flush=True)
+    return dl_url
+
+
 def cmd_submit(args):
     token = get_token()
     repo = args.repo or get_repo_slug()
     pdf_src = os.path.abspath(args.pdf)
     if not os.path.isfile(pdf_src):
         raise FileNotFoundError(f"PDF not found: {pdf_src}")
+
+    size_bytes = os.path.getsize(pdf_src)
+    if size_bytes > 90 * 1024 * 1024:
+        tag = f"inputs-{re.sub(r'[^A-Za-z0-9._-]+', '-', os.path.splitext(os.path.basename(pdf_src))[0].lower())[:45]}"
+        dl_url = ensure_release_and_upload_asset(repo, tag, pdf_src, token)
+        args.pdf_url = dl_url
+        return cmd_dispatch_url(args)
 
     ensure_dir(INBOX_DIR)
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(pdf_src))
