@@ -1,0 +1,199 @@
+name: PDF to Test Factory (Cloud Compute)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'inbox_pdfs/**'
+      - '!inbox_pdfs/.gitkeep'
+  workflow_dispatch:
+    inputs:
+      pdf_path:
+        description: 'Repo path to PDF (optional; processes newest/changed inbox PDF if blank)'
+        required: false
+        default: ''
+      pdf_url:
+        description: 'Direct PDF URL to download on GitHub runner (optional)'
+        required: false
+        default: ''
+      mode:
+        description: 'Grouping mode (auto, shift_wise, exam_wise, chunk, single)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - shift_wise
+          - exam_wise
+          - chunk
+          - single
+      chunk_size:
+        description: 'Questions per test in chunk/auto-flat mode'
+        required: false
+        default: '50'
+      min_questions:
+        description: 'Minimum questions per shift/exam test before merging'
+        required: false
+        default: '10'
+      languages:
+        description: 'Output languages (pa+en, en, en+hi, pa)'
+        required: false
+        default: 'pa+en'
+        type: choice
+        options:
+          - pa+en
+          - en
+          - en+hi
+          - pa
+      ocr_lang:
+        description: 'Tesseract OCR language (auto, pan+eng, eng, hin+eng)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - pan+eng
+          - eng
+          - hin+eng
+      test_type:
+        description: 'Maker-X testType label'
+        required: false
+        default: 'Previous Year Paper'
+      commit_outputs:
+        description: 'Commit generated JSONs to output_tests/ on main?'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write
+
+jobs:
+  build-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Install Tesseract OCR (Punjabi + English + Hindi) & Poppler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-pan tesseract-ocr-eng tesseract-ocr-hin poppler-utils
+
+      - name: Set up Python & install PDF/Image libraries
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip -q
+          pip install -q pymupdf pdfplumber pillow requests
+
+      - name: Resolve target PDF(s) & run Universal Test Factory
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ACE_FINAL_JSON_DIR: ${{ github.workspace }}/output_tests
+        run: |
+          mkdir -p output_tests inbox_pdfs
+          PDF_PATH="${{ github.event.inputs.pdf_path }}"
+          PDF_URL="${{ github.event.inputs.pdf_url }}"
+          MODE="${{ github.event.inputs.mode || 'auto' }}"
+          CHUNK_SIZE="${{ github.event.inputs.chunk_size || '50' }}"
+          MIN_QS="${{ github.event.inputs.min_questions || '10' }}"
+          LANGS="${{ github.event.inputs.languages || 'pa+en' }}"
+          OCR_LANG="${{ github.event.inputs.ocr_lang || 'auto' }}"
+          TEST_TYPE="${{ github.event.inputs.test_type || 'Previous Year Paper' }}"
+
+          if [ -n "$PDF_URL" ]; then
+            echo "Downloading PDF from URL..."
+            URL_BASE=$(basename "${PDF_URL%%\?*}" | tr -cd 'A-Za-z0-9._-')
+            case "$URL_BASE" in
+              *.pdf|*.PDF) ;;
+              *) URL_BASE="remote_run_${{ github.run_number }}.pdf" ;;
+            esac
+            curl -L --fail -o "inbox_pdfs/$URL_BASE" "$PDF_URL"
+            TARGETS="inbox_pdfs/$URL_BASE"
+          elif [ -n "$PDF_PATH" ] && [ -f "$PDF_PATH" ]; then
+            TARGETS="$PDF_PATH"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            TARGETS=$(git diff --name-only HEAD~1 HEAD -- 'inbox_pdfs/*.pdf' 'inbox_pdfs/**/*.pdf' || true)
+            if [ -z "$TARGETS" ]; then
+              TARGETS=$(find inbox_pdfs -type f -iname '*.pdf' | sort)
+            fi
+          else
+            TARGETS=$(find inbox_pdfs -type f -iname '*.pdf' | sort)
+          fi
+
+          if [ -z "$TARGETS" ]; then
+            echo "No PDF files found in inbox_pdfs/. Add a PDF to inbox_pdfs/ or provide pdf_url."
+            exit 0
+          fi
+
+          while IFS= read -r pdf; do
+            [ -f "$pdf" ] || continue
+            echo "=== Processing $pdf ==="
+            python3 engine/universal_pdf_factory.py \
+              --pdf "$pdf" \
+              --mode "$MODE" \
+              --chunk-size "$CHUNK_SIZE" \
+              --min-questions "$MIN_QS" \
+              --languages "$LANGS" \
+              --ocr-lang "$OCR_LANG" \
+              --test-type "$TEST_TYPE" \
+              --out-dir "$ACE_FINAL_JSON_DIR"
+          done <<< "$TARGETS"
+
+      - name: Run Zero-Error Audit & write GitHub Summary
+        run: |
+          python3 engine/audit_tests.py output_tests --no-min-check || true
+          python3 - << 'EOF'
+          import json, os
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          audit_path = "output_tests/audit_report.json"
+          if summary_path and os.path.exists(audit_path):
+              with open(audit_path, "r", encoding="utf-8") as f:
+                  rep = json.load(f)
+              lines = [
+                  "## Ace Test Factory Cloud Run Summary",
+                  f"- **Total Test Files**: {rep.get('total_files', 0)}",
+                  f"- **Clean Passed Files**: {rep.get('passed_files', 0)}",
+                  f"- **Files Needing Review / Warnings**: {rep.get('failed_files', 0)}",
+                  f"- **Total Questions Extracted**: {rep.get('total_questions', 0)}",
+                  "",
+                  "### Error Breakdown",
+                  "```json",
+                  json.dumps(rep.get("error_summary", {}), indent=2),
+                  "```",
+              ]
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(lines) + "\n")
+          EOF
+
+      - name: Upload Generated JSON Tests Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: acetests-output-${{ github.run_number }}
+          path: output_tests/
+          retention-days: 30
+
+      - name: Commit outputs back to repository
+        if: ${{ (github.event.inputs.commit_outputs || 'true') == 'true' }}
+        run: |
+          git config user.name "Ace Test Factory Bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add output_tests/ data/test_ledger.json data/punjabi_cache.json || true
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: generate Maker-X JSON tests (run #${{ github.run_number }}) [skip ci]"
+            git push
+          else
+            echo "No output changes to commit."
+          fi

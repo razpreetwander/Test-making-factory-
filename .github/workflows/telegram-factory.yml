@@ -1,0 +1,78 @@
+name: Telegram Test Factory (Cloud)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Telegram runner mode'
+        required: true
+        default: 'generic'
+        type: choice
+        options:
+          - generic
+          - cgl2025
+      channel:
+        description: 'Telegram channel username (for generic mode)'
+        required: false
+        default: 'htmlopentest'
+      limit:
+        description: 'Max messages/tests to scan'
+        required: false
+        default: '15'
+      search_query:
+        description: 'Optional search filter'
+        required: false
+        default: ''
+
+jobs:
+  telegram-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python & Node.js
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: pip install -q telethon requests
+
+      - name: Restore Telegram credentials from GitHub Secrets
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_SESSION_B64: ${{ secrets.TELEGRAM_SESSION_B64 }}
+        run: |
+          if [ -z "$TELEGRAM_API_ID" ] || [ -z "$TELEGRAM_API_HASH" ] || [ -z "$TELEGRAM_SESSION_B64" ]; then
+            echo "Missing secrets: add TELEGRAM_API_ID, TELEGRAM_API_HASH, and TELEGRAM_SESSION_B64 in Repo Settings -> Secrets."
+            exit 1
+          fi
+          mkdir -p data
+          printf '{"api_id": %s, "api_hash": "%s"}\n' "$TELEGRAM_API_ID" "$TELEGRAM_API_HASH" > data/telegram_config.json
+          echo "$TELEGRAM_SESSION_B64" | base64 -d > data/telegram_session.session
+
+      - name: Run Telegram Factory
+        env:
+          ACE_FINAL_JSON_DIR: ${{ github.workspace }}/output_tests
+          ACE_RAW_HTML_DIR: ${{ github.workspace }}/raw_html
+        run: |
+          if [ "${{ github.event.inputs.mode }}" = "cgl2025" ]; then
+            python3 engine/cgl2025_runner.py
+          else
+            python3 engine/generic_telegram_downloader.py \
+              "${{ github.event.inputs.channel }}" \
+              "${{ github.event.inputs.limit }}" \
+              "${{ github.event.inputs.search_query }}"
+          fi
+          python3 engine/audit_tests.py output_tests --no-min-check || true
+
+      - name: Upload Telegram JSON Outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-tests-${{ github.run_number }}
+          path: output_tests/
+          retention-days: 30

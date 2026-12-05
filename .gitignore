@@ -1,0 +1,18 @@
+# Secrets & Telegram Auth (NEVER commit personal credentials or sessions)
+data/telegram_config.json
+data/telegram_session*
+data/cloudinary_config.json
+*.token
+.env
+.env.*
+
+# Logs & temporary files
+data/*.log
+tmp/
+*.tmp
+*.pyc
+__pycache__/
+.DS_Store
+
+# Optional local caches
+data/cloudinary_cache.json
