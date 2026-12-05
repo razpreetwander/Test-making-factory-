@@ -1,0 +1,110 @@
+name: Punjab Police 2025 Part 2 (Fast 34-Page Repatch & Clean 100+50)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  repatch:
+    runs-on: ubuntu-latest
+    outputs:
+      shift_batches: ${{ steps.prep.outputs.batches }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tesseract
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-pan tesseract-ocr-eng
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -q -r requirements.txt
+      - id: prep
+        env:
+          OMP_THREAD_LIMIT: '1'
+          GH_TOKEN: ${{ github.token }}
+          CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
+        run: |
+          gh release download inputs-pp2025-part2 --repo razpreetwander/Test-making-factory- --pattern "Punjab_Police_2025_All_Shifts_Part2.pdf" --output input.pdf
+          gh release download inputs-pp2025-part2 --repo razpreetwander/Test-making-factory- --pattern "raw_shifts_v1.zip" --output raw_shifts_v1.zip
+          unzip -q raw_shifts_v1.zip -d base_meta
+          mkdir -p patch_chunks work_meta
+          python3 engine/pp2025_tcs_worker.py \
+            --pdf input.pdf \
+            --pages-list "97,154,507,518,530,549,603,608,609,653,656,663,697,714,721,782,885,945,1016,1057,1111,1321,1332,1380,1392,1433,1449,1493,1502,1505,1554,1613,1614,1630" \
+            --workers 4 \
+            --upload-images \
+            --out patch_chunks/patch34.json
+          python3 engine/pp2025_tcs_merge.py \
+            --stage repatch \
+            --base-raw-shifts base_meta/raw_shifts.json \
+            --chunks-dir patch_chunks \
+            --raw-shifts work_meta/raw_shifts.json
+          echo 'batches=[{"idx":0,"start":1,"end":5},{"idx":1,"start":6,"end":10},{"idx":2,"start":11,"end":15},{"idx":3,"start":16,"end":20},{"idx":4,"start":21,"end":25},{"idx":5,"start":26,"end":30}]' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pp2025-repatched-raw-${{ github.run_number }}
+          path: work_meta/raw_shifts.json
+          retention-days: 3
+
+  format-matrix:
+    needs: repatch
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: ${{ fromJson(needs.repatch.outputs.shift_batches) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -q -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: pp2025-repatched-raw-${{ github.run_number }}
+          path: work_meta
+      - env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          mkdir -p formatted_out
+          python3 engine/pp2025_tcs_merge.py \
+            --stage format \
+            --raw-shifts work_meta/raw_shifts.json \
+            --out-root formatted_out \
+            --shift-start "${{ matrix.batch.start }}" \
+            --shift-end "${{ matrix.batch.end }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pp2025-repatched-fmt-${{ github.run_number }}-${{ matrix.batch.idx }}
+          path: formatted_out/
+          retention-days: 3
+
+  package-zip:
+    needs: format-matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -q -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pp2025-repatched-fmt-${{ github.run_number }}-*
+          path: merged_root
+          merge-multiple: true
+      - run: |
+          python3 engine/pp2025_tcs_merge.py \
+            --stage package \
+            --out-root merged_root \
+            --zip-path final_bundle/Punjab_Police_2025_Part2_Tests.zip
+          cat merged_root/audit_report.json | head -n 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pp2025-part2-final-zip-${{ github.run_number }}
+          path: final_bundle/Punjab_Police_2025_Part2_Tests.zip
+          retention-days: 30

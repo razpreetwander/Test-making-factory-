@@ -73,19 +73,120 @@ def _classify_shift(raw_shift):
 
 def _canonical_section(raw_sec):
     low = (raw_sec or "").lower()
-    if any(tok in low for tok in ("qualif", "quolif", "qulalif", "paper of punjabi")):
+    if re.search(r"qu[aou]l+[ilf]*[vy]?i?n?g|paper\s+of\s+p[auo]", low) or ("punjabi" in low and "english" not in low and "paper" in low):
         return "Qualifying Paper of Punjabi Language"
     if "english" in low or "punjabi" in low:
         return "English & Punjabi Language Skills"
     if "quantitative" in low or "numerical" in low or "quant" in low:
         return "Quantitative Aptitude & Numerical Skills"
-    if "mental" in low or "reasoning" in low:
+    if "mental" in low or "reason" in low or "reasan" in low:
         return "Mental Ability & Logical Reasoning"
     if "digital" in low or "computer" in low:
         return "Digital Literacy & Awareness"
     if "general" in low or "awareness" in low:
         return "General Awareness"
     return raw_sec.strip() or "General Awareness"
+
+
+def _apply_canonical_150_sections(cards_150):
+    """Assign exact Punjab Police Constable 2025 Paper 1 (100 Qs) & Paper 2 (50 Qs) sections when shift has 150 Qs."""
+    # Exact TCS Paper 1 blueprint: 1-35 GA, 36-55 Quant, 56-75 Mental Ability, 76-95 EN/PA, 96-100 Digital Literacy
+    p1 = []
+    for idx, c in enumerate(cards_150[:100]):
+        qc = dict(c)
+        if idx < 35:
+            qc["section"] = "General Awareness"
+        elif idx < 55:
+            qc["section"] = "Quantitative Aptitude & Numerical Skills"
+        elif idx < 75:
+            qc["section"] = "Mental Ability & Logical Reasoning"
+        elif idx < 95:
+            qc["section"] = "English & Punjabi Language Skills"
+        else:
+            qc["section"] = "Digital Literacy & Awareness"
+        p1.append(qc)
+
+    p2 = []
+    for c in cards_150[100:150]:
+        qc = dict(c)
+        qc["section"] = "Qualifying Paper of Punjabi Language"
+        p2.append(qc)
+    return p1, p2
+
+
+def patch_raw_shifts(base_raw_shifts, patch_chunks_dir, out_raw_shifts):
+    """Replace only specific pages inside an existing raw_shifts.json using freshly OCR'd patch chunks, then re-apply 100+50 split."""
+    with open(base_raw_shifts, "r", encoding="utf-8") as f:
+        base_data = json.load(f)
+
+    patch_files = sorted(glob.glob(os.path.join(patch_chunks_dir, "**", "*.json"), recursive=True))
+    patched_by_page = {}
+    for pf in patch_files:
+        with open(pf, "r", encoding="utf-8") as f:
+            pdata = json.load(f)
+        for pg in pdata.get("pages", []):
+            patched_by_page[pg["page"]] = pg.get("cards", [])
+
+    print(f"🩹 Loaded {len(patched_by_page)} patched page(s) from {len(patch_files)} file(s).")
+
+    for sh in base_data.get("shifts", []):
+        all_cards = sh.get("paper_1", []) + sh.get("paper_2", [])
+        # Rebuild card stream preserving relative order when replacing cards on patched pages
+        new_cards = []
+        handled_pages = set()
+        for c in all_cards:
+            pno = c.get("page")
+            if pno in patched_by_page:
+                if pno not in handled_pages:
+                    handled_pages.add(pno)
+                    repl = patched_by_page[pno]
+                    orig_on_page = [x for x in all_cards if x.get("page") == pno]
+                    if len(repl) == len(orig_on_page):
+                        # Preserve any existing working Cloudinary URLs if repl matches card count
+                        for old_c, new_c in zip(orig_on_page, repl):
+                            merged_c = dict(old_c)
+                            if new_c.get("q_text", "").strip():
+                                merged_c["q_text"] = new_c["q_text"]
+                            if new_c.get("passage", "").strip() and not merged_c.get("passage", "").strip():
+                                merged_c["passage"] = new_c["passage"]
+                            # Only update individual options if old option was empty or figure icon needed
+                            old_opts = list(merged_c.get("options", ["", "", "", ""]))
+                            new_opts = list(new_c.get("options", ["", "", "", ""]))
+                            old_urls = list(merged_c.get("optionImages", []) or [])
+                            new_urls = list(new_c.get("optionImages", []) or [])
+                            if len(new_urls) == 4 and len(old_urls) < 4:
+                                merged_c["optionImages"] = new_urls
+                                merged_c["options"] = new_opts
+                            else:
+                                for oi in range(4):
+                                    if oi < len(old_opts) and not str(old_opts[oi]).strip() and oi < len(new_opts):
+                                        old_opts[oi] = new_opts[oi]
+                                        if oi < len(new_urls) and new_urls[oi]:
+                                            while len(old_urls) < 4:
+                                                old_urls.append("")
+                                            old_urls[oi] = new_urls[oi]
+                                merged_c["options"] = old_opts
+                                if any(old_urls):
+                                    merged_c["optionImages"] = old_urls
+                            if not old_c.get("q_text", "").strip() and not old_c.get("passage", "").strip() and new_c.get("q_text", "").strip():
+                                merged_c["imageUrl"] = new_c.get("imageUrl", "")
+                            elif new_c.get("imageUrl") and not merged_c.get("imageUrl"):
+                                merged_c["imageUrl"] = new_c["imageUrl"]
+                            new_cards.append(merged_c)
+                    else:
+                        new_cards.extend(repl)
+            else:
+                new_cards.append(c)
+
+        if len(new_cards) == 150:
+            sh["paper_1"], sh["paper_2"] = _apply_canonical_150_sections(new_cards)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_raw_shifts)), exist_ok=True)
+    with open(out_raw_shifts, "w", encoding="utf-8") as f:
+        json.dump(base_data, f, ensure_ascii=False, indent=2)
+    print(f"✅ Repatched & cleanly split {len(base_data.get('shifts', []))} shift(s) -> {out_raw_shifts}")
+    for sh in base_data.get("shifts", []):
+        print(f"  {sh['folder_name']}: P1={len(sh['paper_1'])} | P2={len(sh['paper_2'])}")
 
 
 def stage_split(chunks_dir, out_raw_shifts):
@@ -146,17 +247,7 @@ def stage_split(chunks_dir, out_raw_shifts):
                         current_paper = 2
             else:
                 if current_shift is None:
-                    # Skip any stray elements before first shift's Exam Date/Profile header
                     continue
-
-                # Safety guard: only trigger Paper 2 fallback if Paper 1 already has >= 96 Qs and Q.1..Q.2 restarts
-                try:
-                    qn_int = int(re.sub(r"\D", "", str(obj.get("q_num", ""))) or "0")
-                except Exception:
-                    qn_int = 0
-                if current_paper == 1 and len(current_shift["paper_1"]) >= 96 and 1 <= qn_int <= 2:
-                    current_paper = 2
-                    current_section = "Qualifying Paper of Punjabi Language"
 
                 q_item = dict(obj)
                 q_item["section"] = current_section
@@ -164,6 +255,12 @@ def stage_split(chunks_dir, out_raw_shifts):
                     current_shift["paper_1"].append(q_item)
                 else:
                     current_shift["paper_2"].append(q_item)
+
+    # Deterministically normalize any shift with 150 total questions to exact 100 (Paper 1) + 50 (Paper 2)
+    for sh in shifts:
+        combined = sh["paper_1"] + sh["paper_2"]
+        if len(combined) == 150:
+            sh["paper_1"], sh["paper_2"] = _apply_canonical_150_sections(combined)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_raw_shifts)), exist_ok=True)
     with open(out_raw_shifts, "w", encoding="utf-8") as f:
@@ -400,8 +497,9 @@ def stage_package(out_root, zip_path):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stage", required=True, choices=["split", "format", "package", "all"])
+    ap.add_argument("--stage", required=True, choices=["split", "repatch", "format", "package", "all"])
     ap.add_argument("--chunks-dir", default="chunks")
+    ap.add_argument("--base-raw-shifts", default="base_raw_shifts.json")
     ap.add_argument("--raw-shifts", default="raw_shifts.json")
     ap.add_argument("--out-root", default=None)
     ap.add_argument("--shift-start", type=int, default=1)
@@ -410,6 +508,8 @@ if __name__ == "__main__":
     args = ap.parse_args()
 
     out_root = args.out_root or get_final_json_dir()
+    if args.stage == "repatch":
+        patch_raw_shifts(args.base_raw_shifts, args.chunks_dir, args.raw_shifts)
     if args.stage in ("split", "all"):
         stage_split(args.chunks_dir, args.raw_shifts)
     if args.stage in ("format", "all"):

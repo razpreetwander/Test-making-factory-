@@ -411,10 +411,10 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
             digits = re.sub(r"\D", "", qnum_txt)
         q_num = digits or ""
 
-        # Question text vs Diagram separation using vertical dark stroke run (>=40px = diagram)
+        # Question text vs Diagram separation using vertical dark stroke run (>=55px = diagram)
         q_top_2x = q_y0 + 4
         q_bot_2x = max(q_top_2x + 8, o[0] - 4)
-        q_run, diag_y0 = _max_vert_run_y0(mn_img, 0.108, q_top_2x, 0.68, q_bot_2x, min_run=40, thresh=175)
+        q_run, diag_y0 = _max_vert_run_y0(mn_img, 0.108, q_top_2x, 0.68, q_bot_2x, min_run=55, thresh=175)
         q_ocr_bot_2x = q_bot_2x
         if diag_y0 is not None and diag_y0 >= q_top_2x + 14:
             q_ocr_bot_2x = min(q_bot_2x, max(q_top_2x + 10, diag_y0 - 4))
@@ -433,6 +433,23 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
             q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="pan+eng", psm="7")
             if not q_text.strip():
                 q_text, max_bot35 = _ocr_crop_tsv_bottom(q_crop_tight, tmp_crop, lang="eng", psm="7")
+
+        # Rescue empty single-line or sparse questions via tight-crop --psm 13 / --psm 11 / boost / raw35
+        if not q_text.strip():
+            full_box35 = _sbox(int(w * 0.108), q_top_2x, int(w * 0.92), q_bot_2x)
+            for cand_im, psm_c in (
+                (_tight_crop(cleaned_ocr35.crop(q_box35)), "13"),
+                (_tight_crop(boost_bw35.crop(q_box35)), "13"),
+                (_tight_crop(img_rgb35.crop(q_box35).convert("L")), "13"),
+                (cleaned_ocr35.crop(full_box35), "11"),
+                (boost_bw35.crop(full_box35), "6"),
+                (img_rgb35.crop(full_box35).convert("L"), "6"),
+            ):
+                t_try = _ocr_crop_text(cand_im, tmp_crop, lang="pan+eng", psm=psm_c)
+                if t_try.strip():
+                    q_text = re.sub(r"\s+", " ", t_try).strip()
+                    max_bot35 = 0
+                    break
 
         # Rescue dropped Line-1 (e.g. Page 12 Q26) when a >=34px box yields suspiciously short <36 char text
         if diag_y0 is None and (q_ocr_bot_2x - q_top_2x) >= 34 and len(q_text.strip()) < 36:
@@ -455,9 +472,9 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
         abs_text_bot = q_top_2x + text_bot_rel
         q_img_url = ""
         diag_y_lo = None
-        if diag_y0 is not None:
+        if diag_y0 is not None and (diag_y0 >= q_top_2x + 14 or q_run >= 62):
             diag_y_lo = max(q_top_2x, diag_y0 - 6)
-        elif o[0] - abs_text_bot >= 46:
+        elif max_bot35 > 0 and (o[0] - abs_text_bot >= 46):
             diag_y_lo = abs_text_bot + 5
 
         if diag_y_lo is not None and o[0] - diag_y_lo >= 36:
@@ -537,10 +554,11 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                     o_txt_clean = p13_clean
 
             o_txt = o_txt_clean
-            # Fallback Option Figure check if still empty or non-alnum symbol noise
+            is_fig_q = any(tok in q_text.lower() for tok in ("ਚਿੱਤਰ", "figure", "placeholder", "icon", "image", "diagram"))
             alnum_only = re.sub(r"[\W_]+", "", o_txt)
-            if not alnum_only or (len(o_txt) <= 2 and not alnum_only.isalnum() and not re.search(r"[\u0A00-\u0A7F0-9A-Za-z]", o_txt)):
-                o_box = _tight_ink_box(mn_img, oy0, oy1, 0.153, 0.56, min_w=26, min_h=26)
+            # Detect small UI icons on explicit figure questions (e.g. p.1433) or empty/symbol noise options
+            if (is_fig_q and len(o_txt) <= 10) or (not alnum_only and not re.search(r"[\u0964?!,;:]", o_txt)):
+                o_box = _tight_ink_box(mn_img, oy0, oy1, 0.153, 0.56, min_w=16, min_h=16)
                 if o_box:
                     if upload_images and cloud_ready():
                         opt_urls[k] = upload_bytes(
@@ -549,6 +567,10 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
                             folder="ace_exams_v2/pp2025_part2",
                         )
                     o_txt = f"Figure {k + 1}"
+            if not o_txt and any(tok in q_text for tok in ("ਡੰਡੀ", "ਵਿਸ਼ਰਾਮ")):
+                # Fallback if lone Gurmukhi dandi punctuation stroke was rejected by Tesseract line finder
+                if _tight_ink_box(mn_img, oy0, oy1, 0.145, 0.25, min_w=1, min_h=8):
+                    o_txt = "।"
             opts.append(o_txt)
 
         final_opt_urls = opt_urls if any(opt_urls) else []
@@ -601,6 +623,7 @@ def main():
     ap.add_argument("--pdf", required=True)
     ap.add_argument("--start-page", type=int, default=1)
     ap.add_argument("--end-page", type=int, default=0)
+    ap.add_argument("--pages-list", default="")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--upload-images", action="store_true")
     ap.add_argument("--out", required=True)
@@ -610,9 +633,14 @@ def main():
     total = len(doc)
     doc.close()
 
-    start_p = max(1, args.start_page)
-    end_p = min(total, args.end_page) if args.end_page > 0 else total
-    all_pages = list(range(start_p, end_p + 1))
+    if args.pages_list.strip():
+        all_pages = sorted(set(int(x.strip()) for x in args.pages_list.split(",") if x.strip().isdigit() and 1 <= int(x.strip()) <= total))
+        start_p = all_pages[0] if all_pages else 1
+        end_p = all_pages[-1] if all_pages else total
+    else:
+        start_p = max(1, args.start_page)
+        end_p = min(total, args.end_page) if args.end_page > 0 else total
+        all_pages = list(range(start_p, end_p + 1))
 
     tmp_dir = tempfile.mkdtemp(prefix="pp2025_geo_")
     n_workers = max(1, min(args.workers, len(all_pages)))
