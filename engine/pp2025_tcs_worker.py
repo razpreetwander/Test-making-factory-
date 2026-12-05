@@ -508,7 +508,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images):
 
             o_box35 = _sbox(int(w * 0.138), oy0, int(w * 0.658), oy1)
             def _strip_opt(raw_s):
-                s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])*\s*[1-4][\.\-\),:]+\s*", "", raw_s).strip()
+                s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])*\s*[1-4][\.\-\),]+\s*", "", raw_s).strip()
                 s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])+\s*[1-4]\s+(?=[\u0A00-\u0A7FA-Za-z])", "", s1).strip()
                 return re.sub(r"\s+", " ", s1).strip()
 
