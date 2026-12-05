@@ -37,9 +37,18 @@ jobs:
       - name: Download PDF & inspect sample pages (fast)
         env:
           OMP_THREAD_LIMIT: '1'
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p inspect_out/sample_pages
-          curl -L --fail --connect-timeout 20 --max-time 300 -o input.pdf "${{ github.event.inputs.pdf_url }}"
+          PDF_URL="${{ github.event.inputs.pdf_url }}"
+          if [[ "$PDF_URL" =~ https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+) ]]; then
+            REL_REPO="${BASH_REMATCH[1]}"
+            REL_TAG="${BASH_REMATCH[2]}"
+            REL_FILE="${BASH_REMATCH[3]}"
+            gh release download "$REL_TAG" --repo "$REL_REPO" --pattern "$REL_FILE" --output input.pdf
+          else
+            curl -L --fail -A "Mozilla/5.0" --connect-timeout 20 --max-time 300 -o input.pdf "$PDF_URL"
+          fi
           ls -lh input.pdf
           python3 - << 'EOF'
           import json, os, subprocess, tempfile

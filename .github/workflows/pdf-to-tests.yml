@@ -110,6 +110,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CLOUDINARY_URL: ${{ secrets.CLOUDINARY_URL }}
+          GH_TOKEN: ${{ github.token }}
           ACE_FINAL_JSON_DIR: ${{ github.workspace }}/output_tests
         run: |
           mkdir -p output_tests inbox_pdfs
@@ -130,7 +131,11 @@ jobs:
               *.pdf|*.PDF) ;;
               *) URL_BASE="remote_run_${{ github.run_number }}.pdf" ;;
             esac
-            curl -L --fail -o "inbox_pdfs/$URL_BASE" "$PDF_URL"
+            if [[ "$PDF_URL" =~ https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+) ]]; then
+              gh release download "${BASH_REMATCH[2]}" --repo "${BASH_REMATCH[1]}" --pattern "${BASH_REMATCH[3]}" --output "inbox_pdfs/$URL_BASE"
+            else
+              curl -L --fail -A "Mozilla/5.0" -o "inbox_pdfs/$URL_BASE" "$PDF_URL"
+            fi
             TARGETS="inbox_pdfs/$URL_BASE"
           elif [ -n "$PDF_PATH" ] && [ -f "$PDF_PATH" ]; then
             TARGETS="$PDF_PATH"
