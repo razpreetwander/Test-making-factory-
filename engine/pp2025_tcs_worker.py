@@ -94,12 +94,12 @@ def _clean_ocr_image35(img_rgb35, top_edge=False):
         lambda p: 255 if p > 204 else (0 if p < 120 else int((p - 120) * 255 / 84))
     )
 
-    # Option OCR (supports pale/medium red and green option text while wiping DailyJobAlert pink watermark mn>=164)
+    # Option OCR (supports pale/medium red and green option text while wiping DailyJobAlert pale/medium pink watermark)
     wm_opt = ImageChops.darker(
         pink_diff.point(lambda d: 255 if d > 15 else 0),
         ImageChops.darker(
-            r.point(lambda v: 255 if v >= 210 else 0),
-            mn.point(lambda p: 255 if p >= 164 else 0),
+            r.point(lambda v: 255 if v >= 220 else 0),
+            mn.point(lambda p: 255 if p >= 180 else 0),
         ),
     )
     mn_opt = ImageChops.lighter(mn, wm_opt)
@@ -273,9 +273,20 @@ def _rescue_mixed_pan_eng(crop_img, words_list, tmp_path, is_option=False):
     cw, ch = crop_img.size
     full_txt = " ".join(w["text"] for w in words_list)
 
-    # Short non-Gurmukhi option check (e.g. '੪' -> 'To', '੪੪' -> 'BCC', 'ਉਇ' -> 'CC', '[੭' -> 'Q', '6੧4੧' -> 'GJBJ')
+    # Whole-crop English fallback when pan+eng misreads an entire English passage/question as Gurmukhi-digit gibberish (e.g. '€0।1ਹ।ਏ1੬।15011:...')
+    if not is_option and len(re.findall(r"[\u0A66-\u0A6F]", full_txt)) >= 4:
+        en_full, _, en_fws = _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="eng", psm="6", return_words=True)
+        en_full = en_full.strip()
+        confs = [w["conf"] for w in en_fws if w.get("conf", -1) >= 0]
+        mconf = (sum(confs) / len(confs)) if confs else 0.0
+        en_letters = len(re.findall(r"[A-Za-z]", en_full))
+        en_noise = len(re.findall(r"[`~|_{}\[\]]", en_full))
+        if en_full and mconf >= 60.0 and en_letters >= 25 and en_noise <= 3:
+            return re.sub(r"\s+", " ", en_full).strip()
+
+    # Short non-Gurmukhi option check (e.g. '੪' -> 'To', '੪੪' -> 'BCC', '=) 1' -> 'BCC', 'ਉਇ' -> 'CC', '[੭' -> 'Q', '6੧4੧' -> 'GJBJ')
     if is_option and len(words_list) <= 3 and (
-        re.search(r"[\u0A66-\u0A6F\[\]{}\|॥]", full_txt)
+        re.search(r"[\u0A66-\u0A6F\[\]{}\|॥=€]", full_txt)
         or (len(full_txt) <= 5 and not re.search(r"[\u0A00-\u0A7F]{2,}", full_txt))
         or (len(full_txt) <= 4 and re.search(r"^[\u0A00-\u0A7F]{1,3}$", full_txt))
     ):
@@ -284,7 +295,7 @@ def _rescue_mixed_pan_eng(crop_img, words_list, tmp_path, is_option=False):
         confs = [w["conf"] for w in en_ws if w.get("conf", -1) >= 0]
         mconf = (sum(confs) / len(confs)) if confs else 0.0
         # Only override short Gurmukhi if eng gives high-confidence ASCII word/acronym (never clobber 'ਚਾਕੂ'/'ਨੌਂ')
-        min_req = 55.0 if re.search(r"[\u0A66-\u0A6F\[\]\|॥]", full_txt) else 76.0
+        min_req = 55.0 if re.search(r"[\u0A66-\u0A6F\[\]\|॥=€]", full_txt) else 76.0
         if (
             en_txt
             and mconf >= min_req
@@ -685,7 +696,7 @@ def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None, bo
     wrap_gap = int(9 * h_sc)
     sp = []
     for cur in sp_raw:
-        if sp and (cur[0] - sp[-1][1]) <= wrap_gap and sp[-1][0] >= ys[0] - int(16 * h_sc):
+        if sp and (cur[0] - sp[-1][1]) <= wrap_gap and sp[-1][0] >= ys[0] - int(45 * h_sc):
             prev_has_y = any(sp[-1][0] - tol_m <= yk <= sp[-1][1] + tol_m for yk in ys)
             cur_has_y = any(cur[0] - tol_m <= yk <= cur[1] + tol_m for yk in ys)
             if not (prev_has_y and cur_has_y):
@@ -1145,7 +1156,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 qnum_x1_px = min(bl_mx0 - int(14 * sc), int(w * 0.073))
                 q_x0_px = min(bl_mx0 - int(16 * sc), int(w * 0.073))
                 mask_lo_frac = max(fl + int(8 * sc), bl_mx0 - int(4 * sc)) / float(w)
-                mask_hi_frac = max(0.1226, (bl_mx0 + int(42 * sc)) / float(w))
+                mask_hi_frac = max(0.1248, (bl_mx0 + int(44 * sc)) / float(w))
                 opt_x0_frac = mask_hi_frac
             else:
                 qnum_x0_px = max(fl + int(12 * sc), bl_mx0 - int(58 * sc))
@@ -1400,7 +1411,9 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 q_text = full_q_txt if len(re.findall(r"[\u0A00-\u0A7FA-Za-z]", full_q_txt)) >= 6 else "ਹੱਲ ਕਰੋ / Evaluate the expression given in the image."
 
         # Extract 4 Options individually with Figure detector + Question-ID wall guard + mixed-script rescue
-        opt_lang = "eng" if is_eng_q else "pan+eng"
+        is_punct_q = any(tok in q_text for tok in ("ਡੰਡੀ", "ਵਿਸ਼ਰਾਮ", "ਵਿਰਾਮ", "ਵਿਸਮਿਕ", "ਚਿੰਨ੍ਹ"))
+        is_eng_opt_q = is_eng_q or bool(re.search(r"ਅੰਗਰੇ[ਜ਼ਜ]ੀ\s+ਅਨੁਵਾਦ|English\s+translation|Synonym|Antonym|correctly\s+spelt", q_text, re.I))
+        opt_lang = "eng" if is_eng_opt_q else "pan+eng"
         opts = []
         opt_urls = ["", "", "", ""]
         for k in range(4):
@@ -1453,6 +1466,8 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             def _strip_opt(raw_s):
                 s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])*\s*[1-4][\.\-\),]+\s*", "", raw_s).strip()
                 s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])+\s*[1-4]\s+(?=[\u0A00-\u0A7FA-Za-z])", "", s1).strip()
+                if not is_punct_q and not re.match(r"^\.\d", s1) and len(s1) >= 4:
+                    s1 = re.sub(r"^[.,\-`]+\s+", "", s1).strip()
                 s1 = re.sub(r"\s*Note\s*:\s*For this question.*$", "", s1, flags=re.I | re.S).strip()
                 if len(re.sub(r"[_\s]+", "", s1)) >= 1:
                     s1 = re.sub(r"^_+\s*", "", s1)
@@ -1535,7 +1550,6 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 elif len(o_txt) <= 3:
                     o_txt = ""
 
-            is_punct_q = any(tok in q_text for tok in ("ਡੰਡੀ", "ਵਿਸ਼ਰਾਮ", "ਵਿਰਾਮ", "ਵਿਸਮਿਕ", "ਚਿੰਨ੍ਹ"))
             if not o_txt or (is_punct_q and (o_txt in ("1", "l", "|", "।") or len(o_txt) <= 2)):
                 o_txt = _recognize_punct_opt(mn_img, cleaned_ocr35, _sbox, tmp_crop, punct_x0, oy0, oy1, current_txt=o_txt)
 
