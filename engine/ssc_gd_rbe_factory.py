@@ -46,39 +46,87 @@ def _is_red_color(color_int):
     return r >= 100 and (r - max(g, b)) >= 35
 
 
-def _clean_watermark_gray(img_rgb, wm_thresh=172):
+def _clean_watermark_gray(img_rgb, wm_thresh=184):
     """Strip light-gray RBE diagonal watermark while keeping black stems & dark-red options crisp."""
     r, g, b = img_rgb.split()
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
     return mn.point(lambda p: 255 if p > wm_thresh else (0 if p <= 55 else int((p - 55) * 255 / (wm_thresh - 55))))
 
 
-def _collect_underline_rects(page):
-    """Collect thin horizontal vector underline rectangles below question words (page points)."""
+def _tight_ink_crop(img_gray, pad=10):
+    """Crop tightly around dark ink (<225) and add clean white padding."""
+    mask = img_gray.point(lambda p: 255 if p < 225 else 0)
+    bbox = mask.getbbox()
+    if not bbox:
+        return img_gray
+    x0 = max(0, bbox[0] - pad)
+    y0 = max(0, bbox[1] - pad)
+    x1 = min(img_gray.width, bbox[2] + pad)
+    y1 = min(img_gray.height, bbox[3] + pad)
+    return img_gray.crop((x0, y0, x1, y1))
+
+
+def _collect_underline_rects(page, word_boxes):
+    """Collect thin horizontal underline bars beneath text words (leaving standalone '____' blanks untouched)."""
     pw = page.rect.width
     ph = page.rect.height
     underlines = []
+
+    def _has_text_above(rx0, ry0, rx1):
+        for wx0, wy0, wx1, wy1 in word_boxes:
+            wym = (wy0 + wy1) * 0.5
+            if ry0 - 15.0 <= wym <= ry0 + 2.5 and rx0 - 3.0 <= wx1 and rx1 + 3.0 >= wx0:
+                return True
+        return False
+
     try:
         for drw in page.get_drawings():
             rect = drw.get("rect")
             if rect:
                 w = rect.width
                 h = rect.height
-                if 6.0 <= w <= pw * 0.45 and h <= 2.5 and ph * 0.04 <= rect.y0 <= ph * 0.94:
-                    underlines.append((rect.x0, rect.y0, rect.x1, rect.y1))
+                if 6.0 <= w <= pw * 0.45 and h <= 2.5 and ph * 0.04 <= rect.y0 <= ph * 0.935:
+                    if _has_text_above(rect.x0, rect.y0, rect.x1):
+                        underlines.append((rect.x0, rect.y0, rect.x1, rect.y1))
             for item in drw.get("items", []):
                 if item[0] == "l":
                     p1, p2 = item[1], item[2]
                     dx, dy = abs(p2.x - p1.x), abs(p2.y - p1.y)
                     ym = (p1.y + p2.y) * 0.5
-                    if 6.0 <= dx <= pw * 0.45 and dy <= 1.8 and ph * 0.04 <= ym <= ph * 0.94:
-                        underlines.append((min(p1.x, p2.x), ym - 0.8, max(p1.x, p2.x), ym + 0.8))
+                    rx0, rx1 = min(p1.x, p2.x), max(p1.x, p2.x)
+                    if 6.0 <= dx <= pw * 0.45 and dy <= 1.8 and ph * 0.04 <= ym <= ph * 0.935:
+                        if _has_text_above(rx0, ym, rx1):
+                            underlines.append((rx0, ym - 0.8, rx1, ym + 0.8))
     except Exception:
         pass
-    return underlines
+
+    # Also detect combining low line glyphs (U+0332/U+0333/U+035F) from rawdict char bboxes
+    try:
+        rd = page.get_text("rawdict")
+        for blk in rd.get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines", []):
+                for sp in ln.get("spans", []):
+                    for ch in sp.get("chars", []):
+                        if ch.get("c") in ("\u0332", "\u0333", "\u035f"):
+                            cx0, cy0, cx1, cy1 = ch["bbox"]
+                            if ph * 0.04 <= cy1 <= ph * 0.935 and (cx1 - cx0) >= 1.5:
+                                underlines.append((cx0 - 0.5, max(cy0, cy1 - 2.6), cx1 + 0.5, cy1 + 0.8))
+    except Exception:
+        pass
+
+    # Merge adjacent per-character underline rects into word-level bars
+    merged = []
+    for ux0, uy0, ux1, uy1 in sorted(underlines, key=lambda r: (round(r[1], 1), r[0])):
+        if merged and abs(uy0 - merged[-1][1]) <= 3.0 and ux0 <= merged[-1][2] + 8.0:
+            merged[-1] = (min(merged[-1][0], ux0), min(merged[-1][1], uy0), max(merged[-1][2], ux1), max(merged[-1][3], uy1))
+        else:
+            merged.append((ux0, uy0, ux1, uy1))
+    return merged
 
 
-def _ocr_crop(img_gray, tmp_path, lang="hin+eng", psm="6"):
+def _ocr_crop(img_gray, tmp_path, lang="hin", psm="6"):
     pad = 14
     canvas = Image.new("L", (img_gray.width + pad * 2, img_gray.height + pad * 2), 255)
     canvas.paste(img_gray, (pad, pad))
@@ -111,7 +159,7 @@ def _page_lines_and_words(page):
             txt = "".join(sp.get("text", "") for sp in spans).strip()
             if not txt:
                 continue
-            if y1 < ph * 0.036 or y0 > ph * 0.942:
+            if y1 < ph * 0.036 or y0 > ph * 0.935:
                 continue
             if y0 < ph * 0.145 and PROMO_RE.search(txt):
                 continue
@@ -131,7 +179,7 @@ def _page_lines_and_words(page):
 
     words = []
     for wx0, wy0, wx1, wy1, wtxt, *_ in words_raw:
-        if wy1 < ph * 0.036 or wy0 > ph * 0.942:
+        if wy1 < ph * 0.036 or wy0 > ph * 0.935:
             continue
         wcx, wcy = (wx0 + wx1) * 0.5, (wy0 + wy1) * 0.5
         w_red = False
@@ -225,23 +273,26 @@ def _render_shift_pages(doc, start_page, end_page, zoom=4.0):
     rendered = {}
     for p_idx in range(start_page, end_page + 1):
         page = doc[p_idx]
+        lines, words, pw, ph = _page_lines_and_words(page)
         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
         img_rgb = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         gray = _clean_watermark_gray(img_rgb)
-        ul_rects = _collect_underline_rects(page)
-        if ul_rects:
-            draw = ImageDraw.Draw(gray)
-            for ux0, uy0, ux1, uy1 in ul_rects:
-                draw.rectangle(
-                    (
-                        max(0, int(ux0 * zoom) - 1),
-                        max(0, int(uy0 * zoom) - 2),
-                        min(gray.width, int(ux1 * zoom) + 1),
-                        min(gray.height, int(uy1 * zoom) + 2),
-                    ),
-                    fill=255,
-                )
-        lines, words, pw, ph = _page_lines_and_words(page)
+        draw = ImageDraw.Draw(gray)
+        draw.rectangle((0, 0, gray.width, int(ph * 0.036 * zoom)), fill=255)
+        draw.rectangle((0, int(ph * 0.935 * zoom), gray.width, gray.height), fill=255)
+
+        word_boxes = [(w["x0"], w["y0"], w["x1"], w["y1"]) for w in words]
+        ul_rects = _collect_underline_rects(page, word_boxes)
+        for ux0, uy0, ux1, uy1 in ul_rects:
+            draw.rectangle(
+                (
+                    max(0, int(ux0 * zoom) - 1),
+                    max(0, int(uy0 * zoom) - 2),
+                    min(gray.width, int(ux1 * zoom) + 1),
+                    min(gray.height, int(uy1 * zoom) + 2),
+                ),
+                fill=255,
+            )
         rendered[p_idx] = {
             "gray": gray,
             "lines": lines,
@@ -276,10 +327,16 @@ def _ocr_rect(pg_data, box_pt, tmp_path, mask_rects_pt=None, psm="6"):
                 fill=255,
             )
     auto_psm = psm if crop.height > 72 else "7"
-    txt = _ocr_crop(crop, tmp_path, lang="hin+eng", psm=auto_psm)
-    if not txt and auto_psm != "6":
-        txt = _ocr_crop(crop, tmp_path, lang="hin+eng", psm="6")
-    return txt
+    txt = _ocr_crop(crop, tmp_path, lang="hin", psm=auto_psm)
+    if txt:
+        return txt
+    tight = _tight_ink_crop(crop, pad=12)
+    for lang_try, psm_try in (("hin", "7"), ("hin", "8"), ("hin", "13"), ("hin", "6"), ("hin", "11"), ("hin+eng", "8")):
+        im_try = crop if psm_try == "6" else tight
+        txt = _ocr_crop(im_try, tmp_path, lang=lang_try, psm=psm_try)
+        if txt:
+            return txt
+    return ""
 
 
 def _extract_single_shift(args_tuple):
@@ -438,41 +495,19 @@ def _extract_single_shift(args_tuple):
                 o_by_page = {}
                 for l in opt_lines:
                     o_by_page.setdefault(l["page"], []).append(l)
-                opt_markers = []
-                for p_idx in sorted(o_by_page.keys()):
-                    ls = o_by_page[p_idx]
-                    pdata = rendered[p_idx]
-                    oy_min = min(l["y0"] for l in ls) - 2.0
-                    oy_max = max(l["y1"] for l in ls) + 2.0
-                    for w in pdata["words"]:
-                        if oy_min <= w["y0"] <= oy_max and w["is_red"]:
-                            mw = OPT_WORD_RE.match(w["text"].strip())
-                            if mw:
-                                k_num = int(mw.group(1))
-                                opt_markers.append({
-                                    "k": k_num,
-                                    "page": p_idx,
-                                    "x0": w["x0"],
-                                    "x1": w["x1"],
-                                    "y0": w["y0"],
-                                    "y1": w["y1"],
-                                    "inline": bool(mw.group(2).strip()),
-                                })
-                # Fallback if not all 4 red markers found
-                if len(opt_markers) < 4:
-                    opt_markers = []
+                def _collect_opt_markers(require_red):
+                    markers = []
                     for p_idx in sorted(o_by_page.keys()):
                         ls = o_by_page[p_idx]
                         pdata = rendered[p_idx]
                         oy_min = min(l["y0"] for l in ls) - 2.0
                         oy_max = max(l["y1"] for l in ls) + 2.0
                         for w in pdata["words"]:
-                            if oy_min <= w["y0"] <= oy_max:
+                            if oy_min <= w["y0"] <= oy_max and (not require_red or w["is_red"]):
                                 mw = OPT_WORD_RE.match(w["text"].strip())
                                 if mw:
-                                    k_num = int(mw.group(1))
-                                    opt_markers.append({
-                                        "k": k_num,
+                                    markers.append({
+                                        "k": int(mw.group(1)),
                                         "page": p_idx,
                                         "x0": w["x0"],
                                         "x1": w["x1"],
@@ -480,6 +515,11 @@ def _extract_single_shift(args_tuple):
                                         "y1": w["y1"],
                                         "inline": bool(mw.group(2).strip()),
                                     })
+                    return markers
+
+                opt_markers = _collect_opt_markers(require_red=True)
+                if len(opt_markers) < 4:
+                    opt_markers = _collect_opt_markers(require_red=False)
 
                 # Deduplicate preserving strictly increasing 1,2,3,4
                 picked = {}
