@@ -33,7 +33,24 @@ sys.path.insert(0, os.path.join(KIT_ROOT, "engine"))
 from cloudinary_uploader import is_configured as cloud_ready, upload_bytes
 
 
-def _clean_page_images(img_rgb):
+def _has_top_edge_card(mn_img):
+    """Return True when page starts a Question Card right at y=0..30 (e.g. 2023 sheets without browser header)."""
+    w, h = mn_img.size
+    px = mn_img.load()
+    min_cnt = int(w * 0.85 * 0.85)
+    x0, x1 = int(w * 0.07), int(w * 0.92)
+    for y in range(0, max(6, int(h * 0.006))):
+        if sum(1 for x in range(x0, x1) if px[x, y] < 242) >= min_cnt:
+            return True
+    qn_ink = sum(1 for y in range(int(h * 0.005), int(h * 0.028)) for x in range(int(w * 0.035), int(w * 0.070)) if px[x, y] < 165)
+    if qn_ink >= 100:
+        rt_ink = sum(1 for y in range(2, int(h * 0.030)) for x in range(int(w * 0.70), int(w * 0.97)) if px[x, y] < 180)
+        if rt_ink < 1800:
+            return True
+    return False
+
+
+def _clean_page_images(img_rgb, top_edge=None):
     """
     Create watermark-cleaned RGB (for diagram crops) and min-channel grayscale (for geometry) at 2.0x.
     Preserves black, red, green text and gray section headers while removing pale pink DailyJobAlert watermark.
@@ -41,53 +58,65 @@ def _clean_page_images(img_rgb):
     w, h = img_rgb.size
     r, g, b = img_rgb.split()
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
+    if top_edge is None:
+        top_edge = _has_top_edge_card(mn)
+    bot_frac = 0.965 if top_edge else 0.945
 
     mask = mn.point(lambda p: 255 if p > 195 else 0)
     white_bg = Image.new("RGB", (w, h), (255, 255, 255))
     cleaned_rgb = Image.composite(white_bg, img_rgb, mask)
     draw_rgb = ImageDraw.Draw(cleaned_rgb)
-    draw_rgb.rectangle((0, 0, w, int(h * 0.031)), fill=(255, 255, 255))
-    draw_rgb.rectangle((0, int(h * 0.945), w, h), fill=(255, 255, 255))
+    if not top_edge:
+        draw_rgb.rectangle((0, 0, w, int(h * 0.031)), fill=(255, 255, 255))
+    draw_rgb.rectangle((0, int(h * bot_frac), w, h), fill=(255, 255, 255))
 
     return mn, cleaned_rgb
 
 
-def _clean_ocr_image35(img_rgb35):
-    """Create 3.5x option OCR, banner binary, ink boost, and pink-erased neutral grayscale for Gurmukhi/profile OCR."""
+def _clean_ocr_image35(img_rgb35, top_edge=False):
+    """Create high-res option OCR, banner binary, ink boost, and pink-erased neutral grayscale for Gurmukhi/profile OCR."""
     w, h = img_rgb35.size
     r, g, b = img_rgb35.split()
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
     pink_diff = ImageChops.subtract(r, ImageChops.lighter(g, b))
+    bot_frac = 0.965 if top_edge else 0.945
 
-    # Neutral OCR (black/gray text: questions, Q.N, passages, profile boxes): strip only pale pink watermark, keep dark ink over watermark!
+    # Neutral OCR (black/gray text: questions, Q.N, passages, profile boxes): strip pink watermark down to mn=145
     pink_mask_all = ImageChops.darker(
-        pink_diff.point(lambda d: 255 if d > 15 else 0),
+        pink_diff.point(lambda d: 255 if d > 12 else 0),
         ImageChops.darker(
-            mn.point(lambda p: 255 if p >= 172 else 0),
-            r.point(lambda v: 255 if v >= 198 else 0),
+            mn.point(lambda p: 255 if p >= 145 else 0),
+            r.point(lambda v: 255 if v >= 182 else 0),
         ),
     )
     mn_no_pink = ImageChops.lighter(mn, pink_mask_all)
-    neutral_ocr = mn_no_pink.point(lambda p: 255 if p > 224 else max(0, min(255, int((p - 30) * 255 / 194))))
+    neutral_ocr = mn_no_pink.point(
+        lambda p: 255 if p > 204 else (0 if p < 120 else int((p - 120) * 255 / 84))
+    )
 
-    # Option OCR (supports dark red/green option text while wiping bright pale pink watermark)
+    # Option OCR (supports pale/medium red and green option text while wiping DailyJobAlert pink watermark mn>=164)
     wm_opt = ImageChops.darker(
         pink_diff.point(lambda d: 255 if d > 15 else 0),
         ImageChops.darker(
-            r.point(lambda v: 255 if v >= 218 else 0),
-            mn.point(lambda p: 255 if p >= 182 else 0),
+            r.point(lambda v: 255 if v >= 210 else 0),
+            mn.point(lambda p: 255 if p >= 164 else 0),
         ),
     )
     mn_opt = ImageChops.lighter(mn, wm_opt)
-    cleaned_ocr = mn_opt.point(lambda p: 255 if p > 218 else max(0, min(255, int((p - 25) * 255 / 193))))
+    cleaned_ocr = mn_opt.point(
+        lambda p: 255 if p > 206 else (0 if p < 148 else int((p - 148) * 255 / 58))
+    )
 
-    banner_bw = mn_no_pink.point(lambda p: 255 if p > 224 else 0)
-    boost_bw = mn_opt.point(lambda p: 255 if p > 218 else (0 if p < 165 else int((p - 165) * 4.5)))
+    banner_bw = mn_no_pink.point(lambda p: 255 if p > 218 else 0)
+    boost_bw = mn_opt.point(
+        lambda p: 255 if p > 212 else (0 if p < 164 else int((p - 164) * 255 / 48))
+    )
 
     for im in (cleaned_ocr, banner_bw, boost_bw, neutral_ocr):
         draw = ImageDraw.Draw(im)
-        draw.rectangle((0, 0, w, int(h * 0.032)), fill=255)
-        draw.rectangle((0, int(h * 0.945), w, h), fill=255)
+        if not top_edge:
+            draw.rectangle((0, 0, w, int(h * 0.032)), fill=255)
+        draw.rectangle((0, int(h * bot_frac), w, h), fill=255)
 
     return cleaned_ocr, banner_bw, boost_bw, neutral_ocr
 
@@ -116,20 +145,18 @@ def _tight_crop(gray_img):
     return gray_img.crop(bbox) if bbox else gray_img
 
 
-def _ocr_crop_text(crop_img, tmp_path, lang="pan+eng", psm="6"):
+def _ocr_crop_text(crop_img, tmp_path, lang="pan+eng", psm="6", extra_args=None):
     padded = ImageOps.expand(crop_img, border=24, fill=255)
     padded.save(tmp_path, format="PNG")
-    res = subprocess.run(
-        ["tesseract", tmp_path, "stdout", "-l", lang, "--psm", str(psm)],
-        capture_output=True,
-        text=True,
-    )
+    cmd = ["tesseract", tmp_path, "stdout", "-l", lang, "--psm", str(psm)]
+    if extra_args:
+        cmd.extend(extra_args)
+    res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 and "+" in lang:
-        res = subprocess.run(
-            ["tesseract", tmp_path, "stdout", "-l", "eng", "--psm", str(psm)],
-            capture_output=True,
-            text=True,
-        )
+        cmd2 = ["tesseract", tmp_path, "stdout", "-l", "eng", "--psm", str(psm)]
+        if extra_args:
+            cmd2.extend(extra_args)
+        res = subprocess.run(cmd2, capture_output=True, text=True)
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in res.stdout.splitlines() if ln.strip()]
     return "\n".join(lines)
 
@@ -170,19 +197,21 @@ def _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="pan+eng", psm="6", return_wor
             top = int(cols[cidx["top"]])
             wid = int(cols[cidx["width"]]) if "width" in cidx else 24
             bot = top + int(cols[cidx["height"]])
+            conf = float(cols[cidx["conf"]]) if "conf" in cidx else -1.0
         except Exception:
             continue
         max_bot = max(max_bot, bot)
-        by_line.setdefault((blk, par, ln), []).append((top, left, txt, wid, bot))
+        by_line.setdefault((blk, par, ln), []).append((top, left, txt, wid, bot, conf))
 
     lines = []
     words_out = []
     for k in sorted(by_line.keys(), key=lambda key: min(x[0] for x in by_line[key])):
         ws = sorted(by_line[k], key=lambda x: x[1])
         lines.append(" ".join(x[2] for x in ws).strip())
-        for tp, lf, tx, wd, bt in ws:
+        for tp, lf, tx, wd, bt, cf in ws:
             words_out.append({
                 "text": tx,
+                "conf": cf,
                 "box": (max(0, lf - pad), max(0, tp - pad), min(cw, lf + wd - pad), min(ch, bt - pad)),
             })
     unpadded_bot = max(0, max_bot - pad) if max_bot > 0 else 0
@@ -196,8 +225,188 @@ _KEEP_EN_TOKENS = frozenset({
     "http", "https", "html", "sql", "ai", "it", "gk", "pufa", "dna", "rna", "ph",
     "tv", "fm", "led", "lcd", "atm", "otp", "sms", "sim", "co", "so", "h2o", "co2",
     "mid", "term", "help", "word", "excel", "powerpoint", "project", "sanjay",
-    "she", "box", "wifi", "wi", "fi",
+    "she", "box", "wifi", "wi", "fi", "to", "cc", "bcc", "gmail", "pda",
 })
+
+
+def _strip_opt_qid_artifacts(crop_img):
+    """Erase long horizontal top/bottom box border strokes (e.g. Question ID box top line) from option crops."""
+    im = crop_img.copy()
+    w, h = im.size
+    if w < 120 or h < 12:
+        return im
+    px = im.load()
+    draw = ImageDraw.Draw(im)
+    h_thresh = max(45, int(w * 0.22))
+    for y in range(h):
+        if sum(1 for x in range(int(w * 0.25), w, 2) if px[x, y] < 210) >= h_thresh:
+            # Erase horizontal line pixels inside right zone so Option 4 doesn't pick up '_______'
+            draw.line((int(w * 0.25), y, w, y), fill=255)
+    return im
+
+
+def _ocr_eng_span(crop_img, box, tmp_path):
+    cw, ch = crop_img.size
+    bx0 = max(0, box[0] - 8)
+    by0 = max(0, box[1] - 6)
+    bx1 = min(cw, box[2] + 8)
+    by1 = min(ch, box[3] + 6)
+    if bx1 - bx0 < 6 or by1 - by0 < 6:
+        return "", -1.0
+    scrop = crop_img.crop((bx0, by0, bx1, by1))
+    txt, _, ws = _ocr_crop_tsv_bottom(scrop, tmp_path, lang="eng", psm="7", return_words=True)
+    confs = [w["conf"] for w in ws if w.get("conf", -1) >= 0]
+    mconf = (sum(confs) / len(confs)) if confs else -1.0
+    return txt.strip(), mconf
+
+
+def _rescue_mixed_pan_eng(crop_img, words_list, tmp_path, is_option=False):
+    """
+    Fix Tesseract pan+eng script-switching hallucinations:
+      1) Parenthesized English '(...)' misread with Gurmukhi digits or symbols -> OCR slice in lang='eng'
+      2) Punjabi prefix before '(English Phrase)' misread as non-Gurmukhi Latin -> OCR slice in lang='pan'
+      3) Contiguous token spans with Gurmukhi digits [੦-੯], '॥', or noise brackets -> OCR slice in lang='eng'
+      4) Short acronyms / code options ('To', 'BCC', 'CC', 'GJBJ') misread in Gurmukhi -> verify with 'eng' TSV
+    """
+    if not words_list:
+        return ""
+    cw, ch = crop_img.size
+    full_txt = " ".join(w["text"] for w in words_list)
+
+    # Short non-Gurmukhi option check (e.g. '੪' -> 'To', '੪੪' -> 'BCC', 'ਉਇ' -> 'CC', '[੭' -> 'Q', '6੧4੧' -> 'GJBJ')
+    if is_option and len(words_list) <= 3 and (
+        re.search(r"[\u0A66-\u0A6F\[\]{}\|॥]", full_txt)
+        or (len(full_txt) <= 5 and not re.search(r"[\u0A00-\u0A7F]{2,}", full_txt))
+        or (len(full_txt) <= 4 and re.search(r"^[\u0A00-\u0A7F]{1,3}$", full_txt))
+    ):
+        en_txt, _, en_ws = _ocr_crop_tsv_bottom(crop_img, tmp_path, lang="eng", psm="7", return_words=True)
+        en_txt = en_txt.strip()
+        confs = [w["conf"] for w in en_ws if w.get("conf", -1) >= 0]
+        mconf = (sum(confs) / len(confs)) if confs else 0.0
+        # Only override short Gurmukhi if eng gives high-confidence ASCII word/acronym (never clobber 'ਚਾਕੂ'/'ਨੌਂ')
+        min_req = 55.0 if re.search(r"[\u0A66-\u0A6F\[\]\|॥]", full_txt) else 76.0
+        if (
+            en_txt
+            and mconf >= min_req
+            and re.search(r"[A-Za-z0-9]", en_txt)
+            and re.fullmatch(r"[A-Za-z0-9\s\-\.\(\)\/\,\+:']+", en_txt)
+            and not (len(en_txt) == 1 and re.search(r"[\u0A01-\u0A65]", full_txt))
+        ):
+            return en_txt
+
+    n = len(words_list)
+    used = [False] * n
+    replacements = {}  # start_idx -> (end_idx_exclusive, replacement_text)
+
+    # Pass 1: Parenthesized bilingual spans '(...)' with Gurmukhi digits / noise / mixed scripts
+    i = 0
+    while i < n:
+        tok = words_list[i]["text"]
+        if "(" in tok:
+            j = i
+            ln_y0, ln_y1 = words_list[i]["box"][1], words_list[i]["box"][3]
+            found_close = ")" in tok and tok.find(")") > tok.find("(")
+            while not found_close and j + 1 < n:
+                nb = words_list[j + 1]["box"]
+                if min(ln_y1, nb[3]) <= max(ln_y0, nb[1]) - 8:
+                    break  # moved to different line
+                j += 1
+                if ")" in words_list[j]["text"] or "}" in words_list[j]["text"]:
+                    found_close = True
+                    break
+            span_txt = " ".join(words_list[k]["text"] for k in range(i, j + 1))
+            m_par = re.search(r"\(([^()]+)\)?", span_txt)
+            inner = m_par.group(1) if m_par else span_txt
+            has_bad = bool(
+                re.search(r"[\u0A66-\u0A6F%$#|॥><\[\]{}=_~\\]", inner)
+                or (re.search(r"[\u0A00-\u0A7F]", inner) and re.search(r"[A-Za-z0-9]", inner))
+            )
+            if has_bad and len(inner.strip()) >= 2:
+                ux0 = min(words_list[k]["box"][0] for k in range(i, j + 1))
+                uy0 = min(words_list[k]["box"][1] for k in range(i, j + 1))
+                ux1 = max(words_list[k]["box"][2] for k in range(i, j + 1))
+                uy1 = max(words_list[k]["box"][3] for k in range(i, j + 1))
+                en_s, mconf = _ocr_eng_span(crop_img, (ux0, uy0, ux1, uy1), tmp_path)
+                if en_s and mconf >= 45.0 and len(re.findall(r"[A-Za-z0-9]", en_s)) >= 2:
+                    pre_par = span_txt[: span_txt.find("(")].strip()
+                    if found_close and not en_s.endswith(")"):
+                        en_s = en_s.rstrip("} ") + (")" if "(" in en_s else "")
+                    if "(" in span_txt and "(" not in en_s:
+                        en_s = "(" + en_s
+                    rep_val = f"{pre_par} {en_s}".strip() if pre_par else en_s
+                    replacements[i] = (j + 1, rep_val)
+                    for k in range(i, j + 1):
+                        used[k] = True
+                    # Also check if option had a bilingual Punjabi prefix BEFORE '(' misread as Latin (e.g. 'Weds Meds (Earthshot Prize)')
+                    if is_option and i > 0:
+                        pref_idxs = [k for k in range(0, i) if not used[k]]
+                        if pref_idxs:
+                            pref_txt = " ".join(words_list[k]["text"] for k in pref_idxs)
+                            g_cnt = len(re.findall(r"[\u0A00-\u0A7F]", pref_txt))
+                            l_cnt = len(re.findall(r"[A-Za-z]", pref_txt))
+                            if g_cnt <= 2 and l_cnt >= 3 and re.search(r"[A-Za-z]{4,}", en_s):
+                                px0 = max(0, min(words_list[k]["box"][0] for k in pref_idxs) - 8)
+                                py0 = max(0, min(words_list[k]["box"][1] for k in pref_idxs) - 6)
+                                px1 = min(cw, ux0 - 2)
+                                py1 = min(ch, max(words_list[k]["box"][3] for k in pref_idxs) + 6)
+                                if px1 - px0 >= 12 and py1 - py0 >= 10:
+                                    pa_pref = _ocr_crop_text(crop_img.crop((px0, py0, px1, py1)), tmp_path, lang="pan", psm="7").replace("\n", " ").strip()
+                                    if len(re.findall(r"[\u0A00-\u0A7F]", pa_pref)) >= 4:
+                                        replacements[pref_idxs[0]] = (pref_idxs[-1] + 1, pa_pref)
+                                        for k in pref_idxs:
+                                            used[k] = True
+                    i = j + 1
+                    continue
+        i += 1
+
+    # Pass 2: Contiguous token spans containing Gurmukhi digits [੦-੯] or '॥' / symbol-digit mix (e.g. 'MS PowerPoint', 'Gmail', 'A, B, C', '(ii)', 'km/h')
+    _CLEAN_PA_RE = re.compile(r"^[\u0A01-\u0A65\u0A70-\u0A76,\.\?!;:'\"“”‘’\-।]+$")
+    _NOISE_TRIG_RE = re.compile(r"[\u0A66-\u0A6F॥><\[\]\{\}\|#\$]")
+    i = 0
+    while i < n:
+        if used[i] or not _NOISE_TRIG_RE.search(words_list[i]["text"]):
+            i += 1
+            continue
+        # Expand backwards/forwards across adjacent non-clean-Punjabi tokens on the SAME horizontal line
+        st = i
+        en = i
+        by0, by1 = words_list[i]["box"][1], words_list[i]["box"][3]
+        while st > 0 and not used[st - 1] and not _CLEAN_PA_RE.match(words_list[st - 1]["text"]):
+            pb = words_list[st - 1]["box"]
+            if min(by1, pb[3]) <= max(by0, pb[1]) - 8:
+                break
+            st -= 1
+            by0, by1 = min(by0, pb[1]), max(by1, pb[3])
+        while en + 1 < n and not used[en + 1] and not _CLEAN_PA_RE.match(words_list[en + 1]["text"]):
+            nb = words_list[en + 1]["box"]
+            if min(by1, nb[3]) <= max(by0, nb[1]) - 8:
+                break
+            en += 1
+            by0, by1 = min(by0, nb[1]), max(by1, nb[3])
+        ux0 = min(words_list[k]["box"][0] for k in range(st, en + 1))
+        uy0 = min(words_list[k]["box"][1] for k in range(st, en + 1))
+        ux1 = max(words_list[k]["box"][2] for k in range(st, en + 1))
+        uy1 = max(words_list[k]["box"][3] for k in range(st, en + 1))
+        en_s, mconf = _ocr_eng_span(crop_img, (ux0, uy0, ux1, uy1), tmp_path)
+        if en_s and mconf >= 48.0 and re.search(r"[A-Za-z0-9]", en_s) and "\n" not in en_s:
+            replacements[st] = (en + 1, en_s)
+            for k in range(st, en + 1):
+                used[k] = True
+            i = en + 1
+            continue
+        i += 1
+
+    out = []
+    idx = 0
+    while idx < n:
+        if idx in replacements:
+            end_i, rep_txt = replacements[idx]
+            out.append(rep_txt)
+            idx = end_i
+        else:
+            out.append(words_list[idx]["text"])
+            idx += 1
+    return re.sub(r"\s+", " ", " ".join(out)).strip()
 
 
 def _rescue_latin_words_in_pan(crop_img, words_list, tmp_path):
@@ -256,7 +465,7 @@ def _rescue_latin_words_in_pan(crop_img, words_list, tmp_path):
     return re.sub(r"\s+", " ", " ".join(repaired)).strip()
 
 
-def _detect_h_lines(mn_img, x0_frac, x1_frac, min_ratio=0.975, thresh=242):
+def _detect_h_lines(mn_img, x0_frac, x1_frac, min_ratio=0.975, thresh=242, y0_frac=0.031, y1_frac=0.945):
     """Detect uninterrupted horizontal table border lines across [x0_frac..x1_frac]."""
     w, h = mn_img.size
     x0, x1 = int(w * x0_frac), int(w * x1_frac)
@@ -264,7 +473,7 @@ def _detect_h_lines(mn_img, x0_frac, x1_frac, min_ratio=0.975, thresh=242):
     min_cnt = int(span_w * min_ratio)
     raw = mn_img.crop((x0, 0, x1, h)).tobytes()
     groups = []
-    for y in range(int(h * 0.031), int(h * 0.945)):
+    for y in range(max(0, int(h * y0_frac)), min(h, int(h * y1_frac))):
         row = raw[y * span_w : (y + 1) * span_w]
         if sum(1 for b in row if b < thresh) >= min_cnt:
             if not groups or y - groups[-1][-1] > 4:
@@ -370,7 +579,7 @@ def _detect_mark_clusters(img_rgb, x0_frac=0.082, x1_frac=0.148):
     x0, x1 = int(w * x0_frac), int(w * x1_frac)
     max_bar_cnt = int((x1 - x0) * 0.80)
     rows = []
-    for y in range(int(h * 0.022), int(h * 0.945)):
+    for y in range(int(h * 0.015), int(h * 0.955)):
         g_cnt = r_cnt = 0
         g_minx = r_minx = x1
         for x in range(x0, x1):
@@ -446,13 +655,13 @@ def _detect_mark_clusters(img_rgb, x0_frac=0.082, x1_frac=0.148):
     return clusters
 
 
-def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None):
+def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None, bot_frac=0.945):
     """Infer [o0, o1, o2, o3, o4] option row boundaries on borderless TCS cards."""
     w, h = mn_img.size
     w_sc, h_sc = w / 1190.0, h / 1684.0
     px = mn_img.load()
-    y_a = max(prev_end + 4, ys[0] - int(155 * h_sc))
-    y_b = min(int(h * 0.945), ys[3] + int(145 * h_sc))
+    y_a = max(prev_end + 2, ys[0] - int(155 * h_sc))
+    y_b = min(int(h * bot_frac), ys[3] + int(145 * h_sc))
     if x_frame is not None:
         fl, fr = x_frame
         sc = (max(0.55, min(1.0, (fr - fl) / (w * 0.882)))) * w_sc
@@ -462,18 +671,30 @@ def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None):
         x_lo_frac = 0.074 if (mark_x0 is not None and mark_x0 < int(w * 0.116)) else 0.110
         x_lo, x_hi = int(w * x_lo_frac), int(w * 0.535)  # strictly left of Question ID metadata box
 
-    sp = []
+    sp_raw = []
     gap_y = max(4, int(4 * h_sc))
     for y in range(y_a, y_b):
         if any(px[x, y] < 185 for x in range(x_lo, x_hi)):
-            if sp and y - sp[-1][1] <= gap_y:
-                sp[-1][1] = y
+            if sp_raw and y - sp_raw[-1][1] <= gap_y:
+                sp_raw[-1][1] = y
             else:
-                sp.append([y, y])
+                sp_raw.append([y, y])
+
+    # Merge wrapped intra-option lines (gap <= 9*h_sc) ONLY when in the option zone and not spanning 2 option icons
+    tol_m = max(4, int(4 * h_sc))
+    wrap_gap = int(9 * h_sc)
+    sp = []
+    for cur in sp_raw:
+        if sp and (cur[0] - sp[-1][1]) <= wrap_gap and sp[-1][0] >= ys[0] - int(16 * h_sc):
+            prev_has_y = any(sp[-1][0] - tol_m <= yk <= sp[-1][1] + tol_m for yk in ys)
+            cur_has_y = any(cur[0] - tol_m <= yk <= cur[1] + tol_m for yk in ys)
+            if not (prev_has_y and cur_has_y):
+                sp[-1][1] = cur[1]
+                continue
+        sp.append([cur[0], cur[1]])
 
     tops = []
     bots = []
-    tol_m = max(4, int(4 * h_sc))
     cand_tol = int(24 * h_sc)
     pad_o = int(10 * h_sc)
     for k in range(4):
@@ -494,7 +715,7 @@ def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None):
             tops.append(yc - pad_o)
             bots.append(yc + pad_o)
 
-    # Absorb any wrapped line spans separated inside Option k before Option k+1
+    # Absorb any remaining wrapped line spans separated inside Option k before Option k+1
     for k in range(3):
         for s in sp:
             if s[0] > bots[k] and s[1] < tops[k + 1] - 2:
@@ -511,7 +732,7 @@ def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None):
         lo_k = ys[k - 1] + pad_k
         hi_k = max(lo_k, ys[k] - pad_k)
         o[k] = max(lo_k, min(hi_k, mid))
-    o[4] = min(int(h * 0.945), max(bots[3], ys[3] + pad_o) + int(6 * h_sc))
+    o[4] = min(int(h * bot_frac), max(bots[3], ys[3] + pad_o) + int(6 * h_sc))
 
     q_prevs = [s for s in sp if s[1] <= tops[0] - tol_m]
     if q_prevs:
@@ -523,21 +744,25 @@ def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None):
     return o
 
 
-def _segment_question_cards(img_rgb, mn_img):
+def _segment_question_cards(img_rgb, mn_img, top_edge=False):
     """Locate every Question Card on the page (bordered tables AND borderless light-gray cards)."""
     if _is_dark_cover(img_rgb):
         return [], []
     w, h = img_rgb.size
     w_sc, h_sc = w / 1190.0, h / 1684.0
-    wide_raw = _detect_h_lines(mn_img, 0.07, 0.92, min_ratio=0.96, thresh=242)
-    wide246 = _detect_h_lines(mn_img, 0.08, 0.90, min_ratio=0.90, thresh=246)
+    top_frac = 0.0 if top_edge else 0.031
+    bot_frac = 0.965 if top_edge else 0.945
+    top_floor = int(h * top_frac)
+
+    wide_raw = _detect_h_lines(mn_img, 0.07, 0.92, min_ratio=0.96, thresh=242, y0_frac=top_frac, y1_frac=bot_frac)
+    wide246 = _detect_h_lines(mn_img, 0.08, 0.90, min_ratio=0.90, thresh=246, y0_frac=top_frac, y1_frac=bot_frac)
     wide_ys = sorted(wide_raw)
     for wy in wide246:
         if not any(abs(wy - w0) <= max(5, int(5 * h_sc)) for w0 in wide_ys):
             wide_ys.append(wy)
     wide_ys.sort()
 
-    mid_ys = _detect_h_lines(mn_img, 0.11, 0.64, min_ratio=0.975, thresh=242)
+    mid_ys = _detect_h_lines(mn_img, 0.11, 0.64, min_ratio=0.975, thresh=242, y0_frac=top_frac, y1_frac=bot_frac)
 
     cards = []
     i = 4
@@ -574,7 +799,7 @@ def _segment_question_cards(img_rgb, mn_img):
                         i += 1
                         continue
 
-                prev_card_end = (cards[-1]["o"][4] + int(210 * h_sc)) if cards else int(h * 0.031)
+                prev_card_end = (cards[-1]["o"][4] + int(210 * h_sc)) if cards else top_floor
                 cands = [wy for wy in wide_ys if prev_card_end - int(18 * h_sc) <= wy < o[0] - int(8 * h_sc)]
                 card_top = cands[-1] if cands else prev_card_end
                 inner_divs = [my for my in mid_ys if card_top + int(12 * h_sc) < my < o[0] - int(8 * h_sc)]
@@ -597,9 +822,9 @@ def _segment_question_cards(img_rgb, mn_img):
             if any(c["o"][0] - int(12 * h_sc) <= ys[1] and ys[2] <= c["o"][4] + int(12 * h_sc) for c in cards):
                 continue
             prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - int(12 * h_sc)]
-            prev_end = (max(prior_o4) + int(205 * h_sc)) if prior_o4 else int(h * 0.031)
-            prev_end = min(prev_end, max(int(h * 0.031), ys[0] - int(26 * h_sc)))
-            o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0)
+            prev_end = (max(prior_o4) + int(205 * h_sc)) if prior_o4 else top_floor
+            prev_end = min(prev_end, max(top_floor, ys[0] - int(26 * h_sc)))
+            o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0, bot_frac=bot_frac)
             cands = [wy for wy in wide_ys if prev_end - int(18 * h_sc) <= wy < o[0] - int(8 * h_sc)]
             card_top = cands[-1] if cands else prev_end
             cards.append({
@@ -621,7 +846,7 @@ def _segment_question_cards(img_rgb, mn_img):
         fl = next((x for x in range(int(w * 0.10), int(w * 0.35)) if sum(1 for y in range(y_lo_v, y_hi_v, 3) if px_mn[x, y] < 245) > v_req), None)
         fr = next((x for x in range(int(w * 0.90), int(w * 0.65), -1) if sum(1 for y in range(y_lo_v, y_hi_v, 3) if px_mn[x, y] < 245) > v_req), None)
         if fl is not None and fr is not None and fr - fl >= int(w * 0.45):
-            nw_raw = _detect_h_lines(mn_img, (fl + int(18 * w_sc)) / float(w), (fr - int(18 * w_sc)) / float(w), min_ratio=0.90, thresh=246)
+            nw_raw = _detect_h_lines(mn_img, (fl + int(18 * w_sc)) / float(w), (fr - int(18 * w_sc)) / float(w), min_ratio=0.90, thresh=246, y0_frac=top_frac, y1_frac=bot_frac)
             for wy in nw_raw:
                 if not any(abs(wy - w0) <= max(5, int(5 * h_sc)) for w0 in wide_ys):
                     wide_ys.append(wy)
@@ -633,9 +858,9 @@ def _segment_question_cards(img_rgb, mn_img):
                 if any(c["o"][0] - int(12 * h_sc) <= ys[1] and ys[2] <= c["o"][4] + int(12 * h_sc) for c in cards):
                     continue
                 prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - int(12 * h_sc)]
-                prev_end = (max(prior_o4) + int(205 * sc_nf * h_sc)) if prior_o4 else int(h * 0.031)
-                prev_end = min(prev_end, max(int(h * 0.031), ys[0] - int(26 * h_sc)))
-                o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0, x_frame=(fl, fr))
+                prev_end = (max(prior_o4) + int(205 * sc_nf * h_sc)) if prior_o4 else top_floor
+                prev_end = min(prev_end, max(top_floor, ys[0] - int(26 * h_sc)))
+                o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0, x_frame=(fl, fr), bot_frac=bot_frac)
                 cands = [wy for wy in wide_ys if prev_end - int(18 * h_sc) <= wy < o[0] - int(8 * h_sc)]
                 card_top = cands[-1] if cands else prev_end
                 cards.append({
@@ -655,13 +880,13 @@ def _segment_question_cards(img_rgb, mn_img):
         px_mn2 = mn_img.load()
         cand_boxes = []
         min_box_h = int(165 * h_sc)
-        if wide_ys[0] - int(h * 0.031) >= min_box_h:
-            cand_boxes.append((int(h * 0.031), wide_ys[0]))
+        if wide_ys[0] - top_floor >= min_box_h:
+            cand_boxes.append((top_floor, wide_ys[0]))
         for ji in range(len(wide_ys) - 1):
             if wide_ys[ji + 1] - wide_ys[ji] >= min_box_h:
                 cand_boxes.append((wide_ys[ji], wide_ys[ji + 1]))
-        if int(h * 0.945) - wide_ys[-1] >= min_box_h:
-            cand_boxes.append((wide_ys[-1], int(h * 0.945)))
+        if int(h * bot_frac) - wide_ys[-1] >= min_box_h:
+            cand_boxes.append((wide_ys[-1], int(h * bot_frac)))
         for ya, yb in cand_boxes:
             if any(ya - int(15 * h_sc) <= c["o"][0] <= yb for c in cards):
                 continue
@@ -694,7 +919,7 @@ def _segment_question_cards(img_rgb, mn_img):
                     g4 = filt_sp[si : si + 4]
                     ys4 = [(a + b) // 2 for a, b in g4]
                     if all(int(22 * h_sc) <= ys4[k + 1] - ys4[k] <= int(195 * h_sc) for k in range(3)):
-                        o = _borderless_card_bounds(mn_img, ys4, ya, mark_x0=c_lo)
+                        o = _borderless_card_bounds(mn_img, ys4, ya, mark_x0=c_lo, bot_frac=bot_frac)
                         is_2023_col = c_lo_f < 0.112
                         cards.append({
                             "card_top": ya,
@@ -706,8 +931,8 @@ def _segment_question_cards(img_rgb, mn_img):
                             "no_icon": True,
                             "opt_x0_px": g_hi - 1,
                             "q_x0_px": int(w * 0.075) if is_2023_col else (c_lo - int(4 * w_sc)),
-                            "qnum_x0_px": max(int(w * 0.045 if is_2023_col else 0.065), c_lo - int(55 * w_sc)),
-                            "qnum_x1_px": int(w * 0.072) if is_2023_col else (c_lo - int(8 * w_sc)),
+                            "qnum_x0_px": int(w * 0.030) if is_2023_col else max(int(w * 0.065), c_lo - int(55 * w_sc)),
+                            "qnum_x1_px": int(w * 0.074) if is_2023_col else (c_lo - int(8 * w_sc)),
                             "mark_ys": None,
                             "mark_x0": c_lo,
                         })
@@ -719,13 +944,13 @@ def _segment_question_cards(img_rgb, mn_img):
     cards.sort(key=lambda c: c["o"][0])
     for idx, c in enumerate(cards):
         if idx == 0:
-            prev_e = int(h * 0.031)
+            prev_e = top_floor
         else:
             prev_c = cards[idx - 1]
             p_frame = prev_c.get("frame")
             p_sc = max(0.55, min(1.0, (p_frame[1] - p_frame[0]) / (w * 0.882))) if p_frame else 1.0
             prev_e = prev_c["o"][4] + (int(200 * p_sc * h_sc) if prev_c.get("borderless") else int(210 * h_sc))
-            prev_e = min(prev_e, max(int(h * 0.031), c["o"][0] - int(20 * h_sc)))
+            prev_e = min(prev_e, max(top_floor, c["o"][0] - int(20 * h_sc)))
         c["prev_end"] = prev_e
         if c.get("borderless"):
             cands = [wy for wy in wide_ys if prev_e - int(18 * h_sc) <= wy < c["o"][0] - int(8 * h_sc)]
@@ -815,15 +1040,29 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
     if _is_dark_cover(img_rgb):
         return {"page": pno, "events": [], "cards": []}
 
-    mn_img, cleaned_rgb = _clean_page_images(img_rgb)
-    cards, wide_ys = _segment_question_cards(img_rgb, mn_img)
+    r0, g0, b0 = img_rgb.split()
+    mn_raw = ImageChops.darker(r0, ImageChops.darker(g0, b0))
+    top_edge = _has_top_edge_card(mn_raw)
+    bot_frac = 0.965 if top_edge else 0.945
+    top_frac = 0.0 if top_edge else 0.031
 
-    # Render 3.5x grayscale for razor-sharp Gurmukhi + English OCR (while geometry/diagrams use 2.0x)
-    pix35 = page.get_pixmap(matrix=fitz.Matrix(3.5, 3.5), alpha=False)
+    mn_img, cleaned_rgb = _clean_page_images(img_rgb, top_edge=top_edge)
+    cards, wide_ys = _segment_question_cards(img_rgb, mn_img, top_edge=top_edge)
+    if cards and not top_edge and cards[0]["o"][0] < int(h * 0.115) and cards[0]["card_top"] <= int(h * 0.040):
+        # Fallback if a top-edge card lacked top border pixels
+        top_edge = True
+        bot_frac = 0.965
+        top_frac = 0.0
+        mn_img, cleaned_rgb = _clean_page_images(img_rgb, top_edge=True)
+        cards, wide_ys = _segment_question_cards(img_rgb, mn_img, top_edge=True)
+
+    # Render high-res grayscale for crisp Gurmukhi + English OCR (4.0x on narrower 595pt pages, 3.5x on 793pt pages)
+    ocr_zoom = 4.0 if page.rect.width < 700 else 3.5
+    pix35 = page.get_pixmap(matrix=fitz.Matrix(ocr_zoom, ocr_zoom), alpha=False)
     img_rgb35 = Image.frombytes("RGB", [pix35.width, pix35.height], pix35.samples)
     w35, h35 = img_rgb35.size
     sx, sy = w35 / float(w), h35 / float(h)
-    cleaned_ocr35, banner_bw35, boost_bw35, neutral_ocr35 = _clean_ocr_image35(img_rgb35)
+    cleaned_ocr35, banner_bw35, boost_bw35, neutral_ocr35 = _clean_ocr_image35(img_rgb35, top_edge=top_edge)
 
     def _sbox(x0, y0, x1, y1):
         ax0 = max(0, min(w35 - 2, int(round(x0 * sx))))
@@ -858,11 +1097,11 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             col2_clean = _strip_table_lines(neutral_ocr35.crop(_sbox(int(w * 0.244), int(h * 0.18), int(w * 0.78), min(first_card_top - 4, int(h * 0.42)))))
             col2_txt = _ocr_crop_text(col2_clean, tmp_crop, lang="eng", psm="6")
             if not ex_date:
-                md2 = re.search(r"\b(\d{1,2}\s*[/\-\.]\s*\d{1,2}\s*[/\-\.]\s*20\d{2})\b", col2_txt) or re.search(r"\b(\d{1,2}\s*[/\-\.]\s*\d{1,2}\s*[/\-\.]\s*20\d{2})\b", prof_txt)
+                md2 = re.search(r"\b([0-9]{1,2}\s*[/\-\.]\s*[0-9]{1,2}\s*[/\-\.]\s*20[0-9]{2})\b", col2_txt) or re.search(r"\b([0-9]{1,2}\s*[/\-\.]\s*[0-9]{1,2}\s*[/\-\.]\s*20[0-9]{2})\b", prof_txt)
                 if md2:
                     ex_date = md2.group(1).strip()
             if not ex_shift:
-                ms2 = re.search(r"(\d{1,2}\s*[:\.]?\s*\d{2}\s*(?:AM|PM)\s*[-–—=to ]+\s*\d{1,2}\s*[:\.]?\s*\d{2}\s*(?:AM|PM))", col2_txt + "\n" + prof_txt, re.I)
+                ms2 = re.search(r"([0-9]{1,2}\s*[:\.]?\s*[0-9]{2}\s*(?:AM|PM)\s*[-–—=to ]+\s*[0-9]{1,2}\s*[:\.]?\s*[0-9]{2}\s*(?:AM|PM))", col2_txt + "\n" + prof_txt, re.I)
                 if ms2:
                     ex_shift = ms2.group(1).strip()
         if ex_date or ex_shift:
@@ -882,12 +1121,14 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
     )
 
     w_sc, h_sc = w / 1190.0, h / 1684.0
+    mn_px = mn_img.load()
     for c_idx, card in enumerate(cards):
         fl, fr = card.get("frame", (0, w))
         is_narrow = (fl > int(w * 0.08)) or (fr < int(w * 0.92))
         sc = (max(0.55, min(1.0, (fr - fl) / (w * 0.882))) if is_narrow else 1.0) * w_sc
         bl_mx0 = card.get("mark_x0")
         card_x1_px = (fr - int(16 * sc)) if is_narrow else int(w * 0.92)
+        is_shifted_left = False
         if card.get("no_icon"):
             qnum_x0_px, qnum_x1_px = card["qnum_x0_px"], card["qnum_x1_px"]
             q_x0_px = card["q_x0_px"]
@@ -898,12 +1139,21 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             opt_diag_x0_frac, opt_diag_x1_frac = opt_x0_frac, 0.56
         elif card.get("borderless") and bl_mx0 is not None:
             is_shifted_left = (not is_narrow) and bl_mx0 < int(w * 0.11)
-            qnum_x0_px = max(fl + int(12 * sc), bl_mx0 - int(58 * sc))
-            qnum_x1_px = bl_mx0 - int(17 * sc)
-            q_x0_px = bl_mx0 - (int(20 * sc) if is_shifted_left else int(16 * sc))
-            mask_lo_frac = max(fl + int(8 * sc), bl_mx0 - int(4 * sc)) / float(w)
-            mask_hi_frac = (bl_mx0 + int(40 * sc)) / float(w)
-            opt_x0_frac = max(fl + int(10 * sc), bl_mx0 - int(18 * sc)) / float(w)
+            if is_shifted_left:
+                # 2023 compact left column: Q.N at 0.037..0.068, q_text at 0.076+, icon at 0.087..0.110, 1. at 0.110..0.121, opt text at 0.125+
+                qnum_x0_px = int(w * 0.030)
+                qnum_x1_px = min(bl_mx0 - int(14 * sc), int(w * 0.073))
+                q_x0_px = min(bl_mx0 - int(16 * sc), int(w * 0.073))
+                mask_lo_frac = max(fl + int(8 * sc), bl_mx0 - int(4 * sc)) / float(w)
+                mask_hi_frac = max(0.1226, (bl_mx0 + int(42 * sc)) / float(w))
+                opt_x0_frac = mask_hi_frac
+            else:
+                qnum_x0_px = max(fl + int(12 * sc), bl_mx0 - int(58 * sc))
+                qnum_x1_px = bl_mx0 - int(17 * sc)
+                q_x0_px = bl_mx0 - int(16 * sc)
+                mask_lo_frac = max(fl + int(8 * sc), bl_mx0 - int(4 * sc)) / float(w)
+                mask_hi_frac = (bl_mx0 + int(40 * sc)) / float(w)
+                opt_x0_frac = max(fl + int(10 * sc), bl_mx0 - int(18 * sc)) / float(w)
             opt_x1_frac = ((fr - int(16 * sc)) / float(w)) if is_narrow else 0.900
             punct_x0_frac = mask_hi_frac
             opt_diag_x0_frac = mask_hi_frac
@@ -923,7 +1173,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
         card_top = card["card_top"]
         gap_top = card["prev_end"]
         # Scan gap between previous card end (or profile box bottom) and card_top for Section banners!
-        scan_banner_top = max(int(h * 0.031), gap_top)
+        scan_banner_top = max(int(h * top_frac), gap_top)
         if c_idx == 0 and first_card_top > int(h * 0.25):
             below_prof = [wy for wy in wide_ys if int(h * 0.26) < wy <= card_top - int(24 * h_sc)]
             if below_prof:
@@ -960,6 +1210,8 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             if subq_idx is not None and subq_idx > 0:
                 comp_crop = neutral_ocr35.crop(_sbox(comp_x0_px, comp_top + 3, card_x1_px, inner[subq_idx - 1] - 3))
                 passage, _, p_words = _ocr_crop_tsv_bottom(comp_crop, tmp_crop, lang="pan+eng", psm="6", return_words=True)
+                if re.search(r"[\u0A66-\u0A6F॥><\[\]\{\}\|#\$]|[\(\[][^\)]*[\u0A00-\u0A7F][A-Za-z]", passage):
+                    passage = _rescue_mixed_pan_eng(comp_crop, p_words, tmp_crop, is_option=False) or passage
                 if len(re.findall(r"[\u0A00-\u0A7F]", passage)) >= 12 and re.search(r"[A-Za-z]", passage):
                     passage = _rescue_latin_words_in_pan(comp_crop, p_words, tmp_crop) or passage
                 passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", passage.strip(), flags=re.I).strip()
@@ -967,25 +1219,53 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             elif len(inner) >= 1 and inner[0] - card_top > 55:
                 comp_crop = neutral_ocr35.crop(_sbox(comp_x0_px, card_top + 3, card_x1_px, inner[0] - 3))
                 passage, _, p_words = _ocr_crop_tsv_bottom(comp_crop, tmp_crop, lang="pan+eng", psm="6", return_words=True)
+                if re.search(r"[\u0A66-\u0A6F॥><\[\]\{\}\|#\$]|[\(\[][^\)]*[\u0A00-\u0A7F][A-Za-z]", passage):
+                    passage = _rescue_mixed_pan_eng(comp_crop, p_words, tmp_crop, is_option=False) or passage
                 if len(re.findall(r"[\u0A00-\u0A7F]", passage)) >= 12 and re.search(r"[A-Za-z]", passage):
                     passage = _rescue_latin_words_in_pan(comp_crop, p_words, tmp_crop) or passage
                 passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", passage.strip(), flags=re.I).strip()
                 q_y0 = inner[-1] if inner[-1] < o[0] - 25 else inner[0]
 
-        # Question number crop
-        qnum_crop = neutral_ocr35.crop(_sbox(qnum_x0_px, q_y0 + 3, qnum_x1_px, min(o[0] - 2, q_y0 + 75)))
-        qnum_txt = _ocr_crop_text(qnum_crop, tmp_crop, lang="eng", psm="6")
-        digits = re.sub(r"\D", "", qnum_txt)
-        if not digits:
-            qnum_txt = _ocr_crop_text(qnum_crop, tmp_crop, lang="eng", psm="7")
-            digits = re.sub(r"\D", "", qnum_txt)
-        if not digits:
-            qnum_txt = _ocr_crop_text(_tight_crop(qnum_crop), tmp_crop, lang="eng", psm="8")
-            digits = re.sub(r"\D", "", qnum_txt)
+        # Question number crop (strictly ASCII [0-9] + Q. prefix parser + digits-only whitelist fallback)
+        def _parse_qn(s):
+            m_q = re.search(r"[QO0q]\s*[\.,:\-\s]+\s*([0-9]{1,3})\b", s)
+            if m_q:
+                return m_q.group(1)
+            return re.sub(r"[^0-9]", "", s)
+
+        qnum_crop = neutral_ocr35.crop(_sbox(qnum_x0_px, q_y0 + 3, qnum_x1_px, min(o[0] - 2, q_y0 + int(75 * h_sc))))
+        qnum_txt = _ocr_crop_text(qnum_crop, tmp_crop, lang="eng", psm="7")
+        digits = _parse_qn(qnum_txt)
+        if not digits or (digits.isdigit() and int(digits) > 100):
+            qnum_txt2 = _ocr_crop_text(qnum_crop, tmp_crop, lang="eng", psm="6")
+            d2 = _parse_qn(qnum_txt2)
+            if d2 and int(d2) <= 100:
+                digits = d2
+        if not digits or (digits.isdigit() and int(digits) > 100):
+            qnum_txt3 = _ocr_crop_text(_tight_crop(qnum_crop), tmp_crop, lang="eng", psm="8")
+            d3 = _parse_qn(qnum_txt3)
+            if d3 and int(d3) <= 100:
+                digits = d3
+        if is_shifted_left and (not digits or (digits.isdigit() and int(digits) > 100)):
+            d_only_box = _sbox(int(w * 0.0515), q_y0 + 2, qnum_x1_px, min(o[0] - 2, q_y0 + int(65 * h_sc)))
+            d_only = _ocr_crop_text(
+                neutral_ocr35.crop(d_only_box),
+                tmp_crop,
+                lang="eng",
+                psm="7",
+                extra_args=["-c", "tessedit_char_whitelist=0123456789"],
+            )
+            d4 = re.sub(r"[^0-9]", "", d_only)
+            if d4 and 1 <= int(d4) <= 100:
+                digits = d4
+        if digits and digits.isdigit() and int(digits) > 100:
+            # Last resort strip leading phantom stroke digit ('2'/'3'/'17' from partial 'Q')
+            mod100 = digits[-2:]
+            digits = mod100 if int(mod100) >= 1 else ""
         q_num = digits or ""
 
         # Question text vs Diagram separation using vertical dark stroke run (>=55px = diagram)
-        q_top_2x = q_y0 + 4
+        q_top_2x = q_y0 + 3
         q_bot_2x = max(q_top_2x + 8, o[0] - 4)
         q_run, diag_y0 = _max_vert_run_y0(mn_img, q_x0_frac, q_top_2x, q_run_x1_frac, q_bot_2x, min_run=int(55 * h_sc), thresh=175)
         q_ocr_bot_2x = q_bot_2x
@@ -1028,13 +1308,13 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                     break
 
         # Rescue dropped Line-1 (e.g. Page 12 Q26) when a >=34px box yields suspiciously short <36 char text
-        if diag_y0 is None and (q_ocr_bot_2x - q_top_2x) >= 34 and len(q_text.strip()) < 36:
+        if diag_y0 is None and (q_ocr_bot_2x - q_top_2x) >= int(34 * h_sc) and len(q_text.strip()) < 36:
             q_raw_im = img_rgb35.crop(q_box35).convert("L")
             q_raw_txt, raw_bot, raw_words = _ocr_crop_tsv_bottom(q_raw_im, tmp_crop, lang="pan+eng", psm="6", return_words=True)
             if len(q_raw_txt.strip()) >= max(len(q_text.strip()) + 15, 38):
                 q_text, max_bot35, q_words, q_words_img = q_raw_txt, raw_bot, raw_words, q_raw_im
 
-        # Only switch to pure eng when Gurmukhi script is absent (never wipe mixed English-Gurmukhi questions)
+        # Rescue Gurmukhi-digit / parenthetical / mixed-script tokens BEFORE script branching
         latin = len(re.findall(r"[A-Za-z]", q_text))
         gurmukhi = len(re.findall(r"[\u0A00-\u0A7F]", q_text))
         is_eng_q = gurmukhi <= 1 and latin > 15
@@ -1044,29 +1324,37 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 q_en_try, bot_en_try = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="eng", psm="7")
             if q_en_try.strip():
                 q_text, max_bot35 = q_en_try, bot_en_try
-        elif gurmukhi >= 3 and latin > 0 and q_words:
-            q_text = _rescue_latin_words_in_pan(q_words_img, q_words, tmp_crop) or q_text
-            if not re.search(r"[\(\[][A-Za-z]{4,}", q_text) and re.search(r"(?<![A-Za-z])(?:[a-z]{1,4}|[A-Z]{2,4})(?![A-Za-z])", q_text):
+        else:
+            if q_words and re.search(r"[\u0A66-\u0A6F॥><\[\]\{\}\|#\$]|[\(\[][^\)]*[\u0A00-\u0A7F][A-Za-z0-9]", q_text):
+                q_text = _rescue_mixed_pan_eng(q_words_img, q_words, tmp_crop, is_option=False) or q_text
+                latin = len(re.findall(r"[A-Za-z]", q_text))
+                gurmukhi = len(re.findall(r"[\u0A00-\u0A7F]", q_text))
+            if gurmukhi >= 3 and latin > 0 and q_words:
+                q_text = _rescue_latin_words_in_pan(q_words_img, q_words, tmp_crop) or q_text
+                if not re.search(r"[\(\[][A-Za-z]{4,}", q_text) and re.search(r"(?<![A-Za-z])(?:[a-z]{1,4}|[A-Z]{2,4})(?![A-Za-z])", q_text):
+                    pan_q, pan_bot = _ocr_crop_tsv_bottom(q_words_img, tmp_crop, lang="pan", psm="6")
+                    if len(re.findall(r"[\u0A00-\u0A7F]", pan_q)) > len(re.findall(r"[\u0A00-\u0A7F]", q_text)) + 1:
+                        q_text, max_bot35 = pan_q, pan_bot
+            elif gurmukhi <= 2 and latin <= 15:
                 pan_q, pan_bot = _ocr_crop_tsv_bottom(q_words_img, tmp_crop, lang="pan", psm="6")
-                if len(re.findall(r"[\u0A00-\u0A7F]", pan_q)) > len(re.findall(r"[\u0A00-\u0A7F]", q_text)) + 1:
+                if len(re.findall(r"[\u0A00-\u0A7F]", pan_q)) >= max(4, gurmukhi + 3):
                     q_text, max_bot35 = pan_q, pan_bot
 
         # Split borderless Comprehension + SubQuestion No blocks when inner horizontal borders are absent
-        if not passage and re.search(r"Sub\s*Question", q_text, re.I):
-            m_sq = re.search(r"(.*?)\bSub\s*Question\s*(?:No\.?)?\s*[:\-]?\s*(\d+)?\b[\s\.:]*(.*)", q_text, re.S | re.I)
+        if not passage and (re.search(r"Sub\s*Question", q_text, re.I) or re.search(r"^\s*Comprehension\s*[:\.]", q_text, re.I)):
+            m_sq = re.search(r"(.*?)\bSub\s*Question\s*(?:No\.?)?\s*[:\-]?\s*([0-9]+)?\b[\s\.:]*(.*)", q_text, re.S | re.I)
             if m_sq:
                 raw_p, raw_qn, raw_q = m_sq.group(1), m_sq.group(2), m_sq.group(3)
                 passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", raw_p or "", flags=re.I).strip()
-                if not q_num and raw_qn:
+                if (not q_num or int(q_num) > 100) and raw_qn and int(raw_qn) <= 100:
                     q_num = raw_qn.strip()
-                q_text = re.sub(r"^\s*Q\.\s*\d+\s*[\.:\-]?\s*", "", raw_q or "", flags=re.I).strip()
+                q_text = re.sub(r"^\s*Q\.\s*[0-9]+\s*[\.:\-]?\s*", "", raw_q or "", flags=re.I).strip()
 
         if passage and not q_text.strip():
             # Isolate final bottom question lines directly above o[0] (separated from passage/SubQuestion No)
-            px_mnq = mn_img.load()
             sp_q = []
-            for yy in range(max(q_top_2x, o[0] - 180), o[0] - 2):
-                if any(px_mnq[xx, yy] < 185 for xx in range(q_x0_px, card_x1_px)):
+            for yy in range(max(q_top_2x, o[0] - int(180 * h_sc)), o[0] - 2):
+                if any(mn_px[xx, yy] < 185 for xx in range(q_x0_px, card_x1_px)):
                     if sp_q and yy - sp_q[-1][1] <= 12:
                         sp_q[-1][1] = yy
                     else:
@@ -1079,22 +1367,27 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                     pan_sub = _ocr_crop_text(sub_crop, tmp_crop, lang="pan", psm="6")
                     if len(re.findall(r"[\u0A00-\u0A7F]", pan_sub)) > len(re.findall(r"[\u0A00-\u0A7F]", sub_txt)):
                         sub_txt = pan_sub
-                sub_txt = re.sub(r"^.*?Sub\s*Question\s*(?:No\.?)?\s*[:\-]?\s*\d*\b[\s\.:]*", "", sub_txt, flags=re.S | re.I).strip()
-                sub_txt = re.sub(r"^\s*Q\.\s*\d+\s*[\.:\-]?\s*", "", sub_txt, flags=re.I).strip()
+                sub_txt = re.sub(r"^.*?Sub\s*Question\s*(?:No\.?)?\s*[:\-]?\s*[0-9]*\b[\s\.:]*", "", sub_txt, flags=re.S | re.I).strip()
+                sub_txt = re.sub(r"^\s*Q\.\s*[0-9]+\s*[\.:\-]?\s*", "", sub_txt, flags=re.I).strip()
                 if sub_txt:
                     q_text = sub_txt
+
+        # Re-read is_eng_q after repairs
+        latin = len(re.findall(r"[A-Za-z]", q_text))
+        gurmukhi = len(re.findall(r"[\u0A00-\u0A7F]", q_text))
+        is_eng_q = gurmukhi <= 1 and latin > 15
 
         text_bot_rel = max_bot35 / sy
         abs_text_bot = q_top_2x + text_bot_rel
         q_img_url = ""
         diag_y_lo = None
-        if diag_y0 is not None and (diag_y0 >= q_top_2x + 14 or q_run >= 62):
+        if diag_y0 is not None and (diag_y0 >= q_top_2x + int(14 * h_sc) or q_run >= int(62 * h_sc)):
             diag_y_lo = max(q_top_2x, diag_y0 - 6)
-        elif max_bot35 > 0 and (o[0] - abs_text_bot >= 46):
+        elif max_bot35 > 0 and (o[0] - abs_text_bot >= int(46 * h_sc)):
             diag_y_lo = abs_text_bot + 5
 
-        if diag_y_lo is not None and o[0] - diag_y_lo >= 36:
-            q_diag_box = _tight_ink_box(mn_img, diag_y_lo, o[0] - 4, q_x0_frac, q_diag_x1_frac, min_w=36, min_h=36)
+        if diag_y_lo is not None and o[0] - diag_y_lo >= int(36 * h_sc):
+            q_diag_box = _tight_ink_box(mn_img, diag_y_lo, o[0] - 4, q_x0_frac, q_diag_x1_frac, min_w=int(36 * w_sc), min_h=int(36 * h_sc))
             if q_diag_box and upload_images and cloud_ready():
                 q_img_url = upload_bytes(
                     _crop_png_bytes(cleaned_rgb, q_diag_box),
@@ -1106,13 +1399,13 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 full_q_txt = re.sub(r"\s+", " ", full_q_txt).strip()
                 q_text = full_q_txt if len(re.findall(r"[\u0A00-\u0A7FA-Za-z]", full_q_txt)) >= 6 else "ਹੱਲ ਕਰੋ / Evaluate the expression given in the image."
 
-        # Extract 4 Options individually (x: 13.8%..65.8%) with Figure detector + pale-color boost fallback
+        # Extract 4 Options individually with Figure detector + Question-ID wall guard + mixed-script rescue
         opt_lang = "eng" if is_eng_q else "pan+eng"
         opts = []
         opt_urls = ["", "", "", ""]
         for k in range(4):
             oy0, oy1 = o[k] + 3, o[k + 1] - 3
-            row_h = oy1 - oy0
+            row_h = max(4, oy1 - oy0)
             min_optr = int(32 * h_sc)
             opt_run, _ = _max_vert_run_y0(mn_img, opt_diag_x0_frac, oy0, opt_diag_x1_frac, oy1, min_run=min_optr, thresh=175)
             if opt_run >= min_optr:
@@ -1129,10 +1422,19 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
 
             opt_x0 = opt_x0_frac
             opt_x1 = opt_x1_frac
+            # Clamp right bound left of Question ID metadata box if its vertical border wall overlaps [oy0..oy1]
+            if opt_x1 > 0.56 and not is_narrow:
+                v_req_o = max(8, int(row_h * 0.45))
+                for vx in range(int(w * 0.525), int(w * 0.585)):
+                    if sum(1 for yy in range(oy0, oy1) if mn_px[vx, yy] < 195) >= v_req_o:
+                        opt_x1 = min(opt_x1, (vx - 4) / float(w))
+                        break
             o_box35 = _sbox(int(w * opt_x0), oy0, int(w * opt_x1), oy1)
 
             def _mask_mark(im_crop):
                 if not card.get("borderless") or not card.get("mark_ys"):
+                    return im_crop
+                if opt_x0 >= mask_hi_frac - 1e-4:
                     return im_crop
                 iy0, iy1 = card["mark_ys"][k]
                 bx0, by0 = o_box35[0], o_box35[1]
@@ -1157,19 +1459,29 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 return re.sub(r"\s+", " ", s1).strip()
 
             o_crop = _mask_mark(cleaned_ocr35.crop(o_box35))
+            if opt_x1 > 0.55 and not is_narrow:
+                o_crop = _strip_opt_qid_artifacts(o_crop)
             psm_mode = "7" if row_h <= int(48 * h_sc) else "6"
             alt_psm = "6" if psm_mode == "7" else "7"
-            o_txt = _ocr_crop_text(o_crop, tmp_crop, lang=opt_lang, psm=psm_mode)
+            o_txt, _, o_words = _ocr_crop_tsv_bottom(o_crop, tmp_crop, lang=opt_lang, psm=psm_mode, return_words=True)
             if not o_txt.strip():
-                o_txt = _ocr_crop_text(o_crop, tmp_crop, lang=opt_lang, psm=alt_psm)
+                o_txt, _, o_words = _ocr_crop_tsv_bottom(o_crop, tmp_crop, lang=opt_lang, psm=alt_psm, return_words=True)
             if opt_lang != "eng" and len(re.findall(r"[A-Za-z]", o_txt)) > max(8, len(re.findall(r"[\u0A00-\u0A7F]", o_txt)) * 2):
-                o_txt = _ocr_crop_text(o_crop, tmp_crop, lang="eng", psm=psm_mode)
+                o_txt_en, _, o_ws_en = _ocr_crop_tsv_bottom(o_crop, tmp_crop, lang="eng", psm=psm_mode, return_words=True)
+                if o_txt_en.strip():
+                    o_txt, o_words = o_txt_en, o_ws_en
+            elif opt_lang != "eng" and o_words:
+                rescued_o = _rescue_mixed_pan_eng(o_crop, o_words, tmp_crop, is_option=True)
+                if rescued_o:
+                    o_txt = rescued_o
 
             o_txt_clean = _strip_opt(o_txt)
 
             # Retry pale red/green option text using boost_bw35 and tight-crop --psm 13
             if not re.search(r"[\u0A00-\u0A7F0-9A-Za-z?!,;:\-\u0964]", o_txt_clean):
                 b_raw_crop = _mask_mark(boost_bw35.crop(o_box35))
+                if opt_x1 > 0.55 and not is_narrow:
+                    b_raw_crop = _strip_opt_qid_artifacts(b_raw_crop)
                 b_candidates = [
                     _ocr_crop_text(b_raw_crop, tmp_crop, lang=opt_lang, psm=psm_mode),
                     _ocr_crop_text(_tight_crop(b_raw_crop), tmp_crop, lang=opt_lang, psm="13"),
@@ -1194,8 +1506,11 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 and not re.search(r"[0-9]", q_text)
                 and any(tok in q_text for tok in ("ਸਵਰ", "ਅੱਖਰ", "ਮੁਹਾਰਨੀ", "ਅਖਾਣ", "ਲਗ", "ਮਾਤਰਾ"))
             )
-            if not is_eng_q and opt_lang != "eng" and (_is_fake_lat_opt or _is_fake_digit_opt):
-                p13_txt = _ocr_crop_text(_tight_crop(_mask_mark(boost_bw35.crop(o_box35))), tmp_crop, lang="pan", psm="13")
+            if not is_eng_q and opt_lang != "eng" and (_is_fake_lat_opt or _is_fake_digit_opt) and "(" not in o_txt_clean:
+                p13_crop = _mask_mark(boost_bw35.crop(o_box35))
+                if opt_x1 > 0.55 and not is_narrow:
+                    p13_crop = _strip_opt_qid_artifacts(p13_crop)
+                p13_txt = _ocr_crop_text(_tight_crop(p13_crop), tmp_crop, lang="pan", psm="13")
                 p13_clean = _strip_opt(p13_txt)
                 if (
                     re.search(r"[\u0A00-\u0A7F]", p13_clean)
@@ -1253,8 +1568,8 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
         })
 
     # Scan trailing area below last card for next Section banner (e.g. Mental Ability banner at bottom of page!)
-    tail_top = (cards[-1]["o"][4] + int((200 if cards[-1].get("borderless") else 205) * h_sc)) if cards else int(h * 0.031)
-    tail_bot = int(h * 0.945)
+    tail_top = (cards[-1]["o"][4] + int((200 if cards[-1].get("borderless") else 205) * h_sc)) if cards else int(h * top_frac)
+    tail_bot = int(h * bot_frac)
     if tail_bot - tail_top >= int(24 * h_sc):
         tail_crop = banner_bw35.crop(_sbox(int(w * 0.06), tail_top, int(w * 0.84), tail_bot))
         t_txt = _ocr_crop_text(tail_crop, tmp_crop, lang="eng", psm="6")
