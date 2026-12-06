@@ -235,7 +235,8 @@ def _rescue_latin_words_in_pan(crop_img, words_list, tmp_path):
             repaired.append(tok)
             continue
         is_noise_shape = (
-            re.match(r"^[a-z]{2,5}$", core)
+            re.match(r"^[a-z]{1,6}$", core)
+            or re.match(r"^[A-Z]{2,5}$", core)
             or re.match(r"^[A-Z][a-z]{1,4}$", core)
             or re.match(r"^[0-9]+[A-Za-z]{2,5}[A-Za-z0-9]*$", core)
             or (core == "I" and pre == "" and post == "")
@@ -484,7 +485,7 @@ def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None):
             if s[0] > bots[k] and s[1] < tops[k + 1] - 2:
                 bots[k] = max(bots[k], s[1])
     for s in sp:
-        if 0 < s[0] - bots[3] <= 18 and (s[1] - s[0]) <= 24:
+        if 0 < s[0] - bots[3] <= 28 and (s[1] - s[0]) <= 55:
             bots[3] = max(bots[3], s[1])
 
     o = [0, 0, 0, 0, 0]
@@ -924,8 +925,12 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 q_en_try, bot_en_try = _ocr_crop_tsv_bottom(q_crop, tmp_crop, lang="eng", psm="7")
             if q_en_try.strip():
                 q_text, max_bot35 = q_en_try, bot_en_try
-        elif gurmukhi >= 12 and latin > 0 and q_words:
+        elif gurmukhi >= 3 and latin > 0 and q_words:
             q_text = _rescue_latin_words_in_pan(q_words_img, q_words, tmp_crop) or q_text
+            if not re.search(r"[\(\[][A-Za-z]{4,}", q_text) and re.search(r"(?<![A-Za-z])(?:[a-z]{1,4}|[A-Z]{2,4})(?![A-Za-z])", q_text):
+                pan_q, pan_bot = _ocr_crop_tsv_bottom(q_words_img, tmp_crop, lang="pan", psm="6")
+                if len(re.findall(r"[\u0A00-\u0A7F]", pan_q)) > len(re.findall(r"[\u0A00-\u0A7F]", q_text)) + 1:
+                    q_text, max_bot35 = pan_q, pan_bot
 
         # Split borderless Comprehension + SubQuestion No blocks when inner horizontal borders are absent
         if not passage and re.search(r"Sub\s*Question", q_text, re.I):
@@ -999,6 +1004,8 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             def _strip_opt(raw_s):
                 s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])*\s*[1-4][\.\-\),]+\s*", "", raw_s).strip()
                 s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])+\s*[1-4]\s+(?=[\u0A00-\u0A7FA-Za-z])", "", s1).strip()
+                if len(re.sub(r"[_\s]+", "", s1)) >= 1:
+                    s1 = re.sub(r"^_+\s*", "", s1)
                 return re.sub(r"\s+", " ", s1).strip()
 
             o_crop = _mask_mark(cleaned_ocr35.crop(o_box35))
@@ -1030,16 +1037,26 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                         o_txt_clean = c_clean
                         break
 
-            # Rescue mixed Gurmukhi + lowercase Latin hallucination (e.g. 'faa', 'wr', 'fe') via pure pan --psm 13
-            if (
-                not is_eng_q
-                and opt_lang != "eng"
-                and re.search(r"[\u0A00-\u0A7F]", o_txt_clean)
-                and re.search(r"(?<![A-Za-z])(?!km\b|cm\b|mm\b|kg\b|gm\b|mg\b|ml\b|hr\b|min\b|sec\b|am\b|pm\b|vs\b)[a-z]{2,6}(?![A-Za-z])", o_txt_clean)
-            ):
+            # Rescue mixed/garbled Gurmukhi options (e.g. 'faa', 'WE', 'wf', 'Sac', or '5' for 'ੲ') via pure pan --psm 13
+            _lat_toks = [t for t in re.findall(r"[A-Za-z]+", o_txt_clean) if t.lower() not in _KEEP_EN_TOKENS]
+            _is_real_eng_phrase = len([t for t in _lat_toks if len(t) >= 4]) >= 2 and not re.search(r"[\u0A00-\u0A7F]", o_txt_clean)
+            _is_fake_lat_opt = bool(_lat_toks) and not _is_real_eng_phrase and any(1 <= len(t) <= 6 for t in _lat_toks)
+            _is_fake_digit_opt = (
+                o_txt_clean in ("5", "3", "2", "1")
+                and not re.search(r"[0-9]", q_text)
+                and any(tok in q_text for tok in ("ਸਵਰ", "ਅੱਖਰ", "ਮੁਹਾਰਨੀ", "ਅਖਾਣ", "ਲਗ", "ਮਾਤਰਾ"))
+            )
+            if not is_eng_q and opt_lang != "eng" and (_is_fake_lat_opt or _is_fake_digit_opt):
                 p13_txt = _ocr_crop_text(_tight_crop(_mask_mark(boost_bw35.crop(o_box35))), tmp_crop, lang="pan", psm="13")
                 p13_clean = _strip_opt(p13_txt)
-                if len(re.findall(r"[\u0A00-\u0A7F]", p13_clean)) >= len(re.findall(r"[\u0A00-\u0A7F]", o_txt_clean)) and not re.search(r"[A-Za-z]", p13_clean):
+                if (
+                    re.search(r"[\u0A00-\u0A7F]", p13_clean)
+                    and not re.search(r"[A-Za-z]", p13_clean)
+                    and (
+                        not re.search(r"[\u0A00-\u0A7F]", o_txt_clean)
+                        or len(re.findall(r"[\u0A00-\u0A7F]", p13_clean)) >= len(re.findall(r"[\u0A00-\u0A7F]", o_txt_clean))
+                    )
+                ):
                     o_txt_clean = p13_clean
 
             o_txt = o_txt_clean
@@ -1079,7 +1096,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             "page": pno,
             "top": card_top,
             "q_num": q_num,
-            "q_text": re.sub(r"\s+", " ", q_text).strip(),
+            "q_text": re.sub(r"^\s*_+\s*", "", re.sub(r"\s+", " ", q_text).strip()),
             "passage": re.sub(r"\s+", " ", passage).strip(),
             "options": opts,
             "correct_idx": card["correct_idx"],
