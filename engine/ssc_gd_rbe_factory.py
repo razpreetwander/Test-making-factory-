@@ -159,7 +159,7 @@ def _page_lines_and_words(page):
 
     footer_y = ph * 0.963
     promo_rects = []
-    tg_y0, tg_y1 = ph * 0.963, ph
+    tg_y0, tg_y1 = ph * 0.963, 0.0
     for blk in d.get("blocks", []):
         if blk.get("type") != 0:
             continue
@@ -169,8 +169,12 @@ def _page_lines_and_words(page):
             txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
             if y0 >= ph * 0.910 and PROMO_RE.search(txt):
                 promo_rects.append(ln["bbox"])
-                tg_y0 = min(tg_y0, y0)
-                tg_y1 = max(tg_y1, y1)
+                if y0 < ph * 0.965:
+                    if y0 < tg_y0:
+                        tg_y0 = y0
+                        tg_y1 = y1
+                    elif y0 <= tg_y0 + 3.0:
+                        tg_y1 = max(tg_y1, y1)
 
     span_entries = []
     lines = []
@@ -311,9 +315,10 @@ def _render_shift_pages(doc, start_page, end_page, zoom=4.0):
         draw.rectangle((0, 0, gray.width, int(ph * 0.036 * zoom)), fill=255)
         cutoff_px = int(min(ph * 0.963, tg_y0) * zoom)
         last_y0 = max((l["y0"] for l in lines), default=0.0)
-        if lines and last_y0 >= ph * 0.915 and tg_y0 < ph * 0.963:
-            lo = max(0, int((last_y0 + 6.5) * zoom))
-            hi = min(gray.height - 1, int((tg_y0 + (tg_y1 - tg_y0) * 0.55) * zoom))
+        if lines and last_y0 >= ph * 0.915 and tg_y0 < ph * 0.963 and tg_y1 > tg_y0:
+            lo = max(0, int((last_y0 + 6.0) * zoom))
+            hi_pt = min(tg_y1 - 1.0, max(tg_y0 + 3.0, tg_y1 - 4.5))
+            hi = min(gray.height - 1, int(hi_pt * zoom))
             if lo < hi:
                 x_lo = max(0, int(pw * 0.03 * zoom))
                 x_hi = min(gray.width, int(pw * 0.97 * zoom))
@@ -324,7 +329,7 @@ def _render_shift_pages(doc, start_page, end_page, zoom=4.0):
                 best_cnt = 10**9
                 for ry in range(h_s):
                     row_slice = px[ry * w_s : (ry + 1) * w_s]
-                    cnt = sum(1 for v in row_slice if v < 200)
+                    cnt = sum(1 for v in row_slice if v < 220)
                     if cnt <= best_cnt:
                         best_cnt = cnt
                         best_y = lo + ry
