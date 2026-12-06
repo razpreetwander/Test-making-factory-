@@ -1,0 +1,83 @@
+name: SSC GD 2025 Hindi 42-Shift Factory
+
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      pdf_url:
+        description: 'Release asset or direct PDF URL'
+        required: true
+        default: 'https://github.com/razpreetwander/Test-making-factory-/releases/download/inputs-ssc-gd-2025-hindi/Hindi_compilation__hindi_SSC_GD_2025_T-1_RBE_compressed.pdf'
+      raw_json_url:
+        description: 'Optional pre-verified raw JSON URL to skip OCR and run formatting/packaging only'
+        required: false
+        default: ''
+      workers:
+        description: 'Parallel shift workers for extraction'
+        required: false
+        default: '4'
+
+jobs:
+  build-ssc-gd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tesseract (Hindi + English) & Poppler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-hin tesseract-ocr-eng poppler-utils
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - run: pip install -q -r requirements.txt
+
+      - name: Download Input & Extract / Format 42 Shifts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OMP_THREAD_LIMIT: '1'
+        run: |
+          mkdir -p work_ssc out_ssc zip_out
+          RAW_URL="${{ github.event.inputs.raw_json_url }}"
+          if [ -n "$RAW_URL" ]; then
+            if [[ "$RAW_URL" =~ https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+) ]]; then
+              gh release download "${BASH_REMATCH[2]}" --repo "${BASH_REMATCH[1]}" --pattern "${BASH_REMATCH[3]}" --output work_ssc/raw_ssc_gd_2025.json
+            else
+              curl -L --fail -A "Mozilla/5.0" -o work_ssc/raw_ssc_gd_2025.json "$RAW_URL"
+            fi
+          else
+            PDF_URL="${{ github.event.inputs.pdf_url }}"
+            if [[ "$PDF_URL" =~ https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+) ]]; then
+              gh release download "${BASH_REMATCH[2]}" --repo "${BASH_REMATCH[1]}" --pattern "${BASH_REMATCH[3]}" --output input.pdf
+            else
+              curl -L --fail -A "Mozilla/5.0" -o input.pdf "$PDF_URL"
+            fi
+            python3 engine/ssc_gd_rbe_factory.py \
+              --stage extract \
+              --pdf input.pdf \
+              --raw-json work_ssc/raw_ssc_gd_2025.json \
+              --workers "${{ github.event.inputs.workers || '4' }}"
+          fi
+
+          python3 engine/ssc_gd_rbe_factory.py \
+            --stage format \
+            --raw-json work_ssc/raw_ssc_gd_2025.json \
+            --out-root out_ssc \
+            --zip-out zip_out/SSC_GD_2025_Hindi_Tests.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ssc-gd-2025-hindi-${{ github.run_number }}
+          path: |
+            work_ssc/raw_ssc_gd_2025.json
+            out_ssc/audit_report.json
+            zip_out/SSC_GD_2025_Hindi_Tests.zip
+          retention-days: 7
