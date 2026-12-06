@@ -157,15 +157,20 @@ def _page_lines_and_words(page):
     d = page.get_text("dict")
     words_raw = page.get_text("words")  # (x0,y0,x1,y1,word,bno,lno,wno)
 
-    footer_y = ph * 0.958
+    footer_y = ph * 0.963
+    promo_rects = []
+    tg_y0, tg_y1 = ph * 0.963, ph
     for blk in d.get("blocks", []):
         if blk.get("type") != 0:
             continue
         for ln in blk.get("lines", []):
             y0 = ln["bbox"][1]
+            y1 = ln["bbox"][3]
             txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
             if y0 >= ph * 0.910 and PROMO_RE.search(txt):
-                footer_y = min(footer_y, y0 - 2.0)
+                promo_rects.append(ln["bbox"])
+                tg_y0 = min(tg_y0, y0)
+                tg_y1 = max(tg_y1, y1)
 
     span_entries = []
     lines = []
@@ -179,6 +184,8 @@ def _page_lines_and_words(page):
             if not txt:
                 continue
             if y1 < ph * 0.036 or y0 >= footer_y:
+                continue
+            if y0 >= ph * 0.910 and PROMO_RE.search(txt):
                 continue
             if y0 < ph * 0.145 and PROMO_RE.search(txt):
                 continue
@@ -201,6 +208,10 @@ def _page_lines_and_words(page):
         if wy1 < ph * 0.036 or wy0 >= footer_y:
             continue
         wcx, wcy = (wx0 + wx1) * 0.5, (wy0 + wy1) * 0.5
+        if any(px0 - 1 <= wcx <= px1 + 1 and py0 <= wcy <= py1 for px0, py0, px1, py1 in promo_rects):
+            continue
+        if wy0 >= ph * 0.945 and PROMO_RE.search(wtxt):
+            continue
         w_red = False
         for (sx0, sy0, sx1, sy1), s_red in span_entries:
             if sx0 - 1 <= wcx <= sx1 + 1 and sy0 - 1 <= wcy <= sy1 + 1:
@@ -211,7 +222,7 @@ def _page_lines_and_words(page):
             "text": wtxt, "is_red": w_red,
         })
     words.sort(key=lambda it: (round(it["y0"], 1), it["x0"]))
-    return lines, words, pw, ph, footer_y
+    return lines, words, pw, ph, (tg_y0, tg_y1)
 
 
 def _detect_shifts(doc):
@@ -292,13 +303,33 @@ def _render_shift_pages(doc, start_page, end_page, zoom=4.0):
     rendered = {}
     for p_idx in range(start_page, end_page + 1):
         page = doc[p_idx]
-        lines, words, pw, ph, footer_y = _page_lines_and_words(page)
+        lines, words, pw, ph, (tg_y0, tg_y1) = _page_lines_and_words(page)
         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
         img_rgb = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         gray = _clean_watermark_gray(img_rgb)
         draw = ImageDraw.Draw(gray)
         draw.rectangle((0, 0, gray.width, int(ph * 0.036 * zoom)), fill=255)
-        draw.rectangle((0, int(footer_y * zoom), gray.width, gray.height), fill=255)
+        cutoff_px = int(min(ph * 0.963, tg_y0) * zoom)
+        last_y0 = max((l["y0"] for l in lines), default=0.0)
+        if lines and last_y0 >= ph * 0.915 and tg_y0 < ph * 0.963:
+            lo = max(0, int((last_y0 + 6.5) * zoom))
+            hi = min(gray.height - 1, int((tg_y0 + (tg_y1 - tg_y0) * 0.55) * zoom))
+            if lo < hi:
+                x_lo = max(0, int(pw * 0.03 * zoom))
+                x_hi = min(gray.width, int(pw * 0.97 * zoom))
+                strip = gray.crop((x_lo, lo, x_hi, hi + 1))
+                w_s, h_s = strip.size
+                px = list(strip.getdata())
+                best_y = cutoff_px
+                best_cnt = 10**9
+                for ry in range(h_s):
+                    row_slice = px[ry * w_s : (ry + 1) * w_s]
+                    cnt = sum(1 for v in row_slice if v < 200)
+                    if cnt <= best_cnt:
+                        best_cnt = cnt
+                        best_y = lo + ry
+                cutoff_px = best_y
+        draw.rectangle((0, cutoff_px, gray.width, gray.height), fill=255)
 
         word_boxes = [(w["x0"], w["y0"], w["x1"], w["y1"]) for w in words]
         ul_rects = _collect_underline_rects(page, word_boxes)
@@ -345,16 +376,16 @@ def _ocr_rect(pg_data, box_pt, tmp_path, mask_rects_pt=None, psm="6"):
                 ),
                 fill=255,
             )
-    auto_psm = psm if crop.height > 72 else "7"
-    txt = _ocr_crop(crop, tmp_path, lang="hin", psm=auto_psm)
+    tight = _tight_ink_crop(crop, pad=16)
+    auto_psm = psm if tight.height > 76 else "7"
+    txt = _ocr_crop(tight, tmp_path, lang="hin", psm=auto_psm)
     if txt:
-        return txt
-    tight = _tight_ink_crop(crop, pad=12)
+        return txt.replace("\u200c", "").replace("\u200d", "")
     for lang_try, psm_try in (("hin", "7"), ("hin", "8"), ("hin", "13"), ("hin", "6"), ("hin", "11"), ("hin+eng", "8")):
         im_try = crop if psm_try == "6" else tight
         txt = _ocr_crop(im_try, tmp_path, lang=lang_try, psm=psm_try)
         if txt:
-            return txt
+            return txt.replace("\u200c", "").replace("\u200d", "")
     return ""
 
 
@@ -567,12 +598,26 @@ def _extract_single_shift(args_tuple):
                     row_y1 = max(row_y0 + 14.0, next_y0)
 
                     for m_idx, m in enumerate(row):
-                        cx0 = (m["x0"] if m["inline"] else m["x1"] + 0.5)
+                        if m["inline"]:
+                            cx0 = max(0.0, m["x0"] - 0.5)
+                        else:
+                            next_ws = [
+                                w["x0"] for w in pdata["words"]
+                                if abs(w["y0"] - m["y0"]) <= 4.0 and w["x0"] > m["x0"] + 0.5
+                            ]
+                            nx0 = min(next_ws) if next_ws else None
+                            if nx0 is not None and nx0 >= m["x1"] + 1.2:
+                                cx0 = (m["x1"] + nx0) * 0.5
+                            elif nx0 is not None:
+                                cx0 = max(0.0, m["x0"] - 0.5)
+                            else:
+                                cx0 = m["x1"] + 0.3
                         cx1 = row[m_idx + 1]["x0"] - 3.0 if m_idx + 1 < len(row) else pdata["pw"] * 0.94
                         if cx1 <= cx0 + 4.0:
                             cx1 = cx0 + 60.0
                         ot = _ocr_rect(pdata, (cx0, row_y0, cx1, row_y1), tmp_path, psm="6")
-                        ot = re.sub(r"^[1-4]\s*[\.\)\-:]\s*", "", ot).strip()
+                        dev_k = chr(0x0966 + m["k"]) if 1 <= m["k"] <= 4 else ""
+                        ot = re.sub(rf"^(?:[{m['k']}{dev_k}1-4१-४lI\|]\s*[\.\)\-:]+\s*)", "", ot).strip()
                         ot = re.sub(r"\s+", " ", ot).strip()
                         if 1 <= m["k"] <= 4:
                             opts_out[m["k"] - 1] = ot
@@ -581,6 +626,7 @@ def _extract_single_shift(args_tuple):
                 "q_num": qn,
                 "passage": passage_text if (passage_text and passage_first_q and qn >= passage_first_q) else "",
                 "q_text": q_stem,
+                "fitz_raw": " ".join(l["text"] for l in q_lines),
                 "underline_hints": ul_hints,
                 "options": opts_out,
                 "correct_idx": ans_map.get(qn, -1),
