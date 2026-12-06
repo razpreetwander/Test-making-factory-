@@ -17,7 +17,10 @@ import zipfile
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 
-import fitz
+try:
+    import fitz
+except ImportError:
+    fitz = None
 from PIL import Image, ImageChops, ImageDraw
 
 KIT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,7 +49,7 @@ def _is_red_color(color_int):
     return r >= 100 and (r - max(g, b)) >= 35
 
 
-def _clean_watermark_gray(img_rgb, wm_thresh=184):
+def _clean_watermark_gray(img_rgb, wm_thresh=172):
     """Strip light-gray RBE diagonal watermark while keeping black stems & dark-red options crisp."""
     r, g, b = img_rgb.split()
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
@@ -85,7 +88,7 @@ def _collect_underline_rects(page, word_boxes):
             if rect:
                 w = rect.width
                 h = rect.height
-                if 6.0 <= w <= pw * 0.45 and h <= 2.5 and ph * 0.04 <= rect.y0 <= ph * 0.935:
+                if 6.0 <= w <= pw * 0.45 and h <= 2.5 and ph * 0.04 <= rect.y0 <= ph * 0.943:
                     if _has_text_above(rect.x0, rect.y0, rect.x1):
                         underlines.append((rect.x0, rect.y0, rect.x1, rect.y1))
             for item in drw.get("items", []):
@@ -94,13 +97,13 @@ def _collect_underline_rects(page, word_boxes):
                     dx, dy = abs(p2.x - p1.x), abs(p2.y - p1.y)
                     ym = (p1.y + p2.y) * 0.5
                     rx0, rx1 = min(p1.x, p2.x), max(p1.x, p2.x)
-                    if 6.0 <= dx <= pw * 0.45 and dy <= 1.8 and ph * 0.04 <= ym <= ph * 0.935:
+                    if 6.0 <= dx <= pw * 0.45 and dy <= 1.8 and ph * 0.04 <= ym <= ph * 0.943:
                         if _has_text_above(rx0, ym, rx1):
                             underlines.append((rx0, ym - 0.8, rx1, ym + 0.8))
     except Exception:
         pass
 
-    # Also detect combining low line glyphs (U+0332/U+0333/U+035F) from rawdict char bboxes
+    # Also detect combining low line glyphs (U+0332/U+0333/U+035F) using preceding glyph bbox when zero-width
     try:
         rd = page.get_text("rawdict")
         for blk in rd.get("blocks", []):
@@ -108,11 +111,17 @@ def _collect_underline_rects(page, word_boxes):
                 continue
             for ln in blk.get("lines", []):
                 for sp in ln.get("spans", []):
-                    for ch in sp.get("chars", []):
+                    chars = sp.get("chars", [])
+                    for ci, ch in enumerate(chars):
                         if ch.get("c") in ("\u0332", "\u0333", "\u035f"):
                             cx0, cy0, cx1, cy1 = ch["bbox"]
-                            if ph * 0.04 <= cy1 <= ph * 0.935 and (cx1 - cx0) >= 1.5:
-                                underlines.append((cx0 - 0.5, max(cy0, cy1 - 2.6), cx1 + 0.5, cy1 + 0.8))
+                            if (cx1 - cx0) < 1.5 and ci > 0:
+                                px0, py0, px1, py1 = chars[ci - 1]["bbox"]
+                                ux0, uy0, ux1, uy1 = px0, max(py0, py1 - 2.2), px1, py1 + 1.2
+                            else:
+                                ux0, uy0, ux1, uy1 = cx0 - 0.5, max(cy0, cy1 - 2.4), cx1 + 0.5, cy1 + 1.2
+                            if ph * 0.04 <= uy1 <= ph * 0.943 and (ux1 - ux0) >= 1.5:
+                                underlines.append((ux0, uy0, ux1, uy1))
     except Exception:
         pass
 
@@ -159,9 +168,9 @@ def _page_lines_and_words(page):
             txt = "".join(sp.get("text", "") for sp in spans).strip()
             if not txt:
                 continue
-            if y1 < ph * 0.036 or y0 > ph * 0.935:
+            if y1 < ph * 0.036 or y0 > ph * 0.943:
                 continue
-            if y0 < ph * 0.145 and PROMO_RE.search(txt):
+            if (y0 < ph * 0.145 or y0 >= ph * 0.920) and PROMO_RE.search(txt):
                 continue
             has_red = any(_is_red_color(sp.get("color", 0)) for sp in spans if sp.get("text", "").strip())
             has_black = any(not _is_red_color(sp.get("color", 0)) for sp in spans if sp.get("text", "").strip())
@@ -179,7 +188,9 @@ def _page_lines_and_words(page):
 
     words = []
     for wx0, wy0, wx1, wy1, wtxt, *_ in words_raw:
-        if wy1 < ph * 0.036 or wy0 > ph * 0.935:
+        if wy1 < ph * 0.036 or wy0 > ph * 0.943:
+            continue
+        if wy0 >= ph * 0.920 and PROMO_RE.search(wtxt):
             continue
         wcx, wcy = (wx0 + wx1) * 0.5, (wy0 + wy1) * 0.5
         w_red = False
@@ -279,7 +290,7 @@ def _render_shift_pages(doc, start_page, end_page, zoom=4.0):
         gray = _clean_watermark_gray(img_rgb)
         draw = ImageDraw.Draw(gray)
         draw.rectangle((0, 0, gray.width, int(ph * 0.036 * zoom)), fill=255)
-        draw.rectangle((0, int(ph * 0.935 * zoom), gray.width, gray.height), fill=255)
+        draw.rectangle((0, int(ph * 0.943 * zoom), gray.width, gray.height), fill=255)
 
         word_boxes = [(w["x0"], w["y0"], w["x1"], w["y1"]) for w in words]
         ul_rects = _collect_underline_rects(page, word_boxes)
