@@ -157,6 +157,16 @@ def _page_lines_and_words(page):
     d = page.get_text("dict")
     words_raw = page.get_text("words")  # (x0,y0,x1,y1,word,bno,lno,wno)
 
+    footer_y = ph * 0.958
+    for blk in d.get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", []):
+            y0 = ln["bbox"][1]
+            txt = "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
+            if y0 >= ph * 0.910 and PROMO_RE.search(txt):
+                footer_y = min(footer_y, y0 - 2.0)
+
     span_entries = []
     lines = []
     for blk in d.get("blocks", []):
@@ -168,9 +178,9 @@ def _page_lines_and_words(page):
             txt = "".join(sp.get("text", "") for sp in spans).strip()
             if not txt:
                 continue
-            if y1 < ph * 0.036 or y0 > ph * 0.943:
+            if y1 < ph * 0.036 or y0 >= footer_y:
                 continue
-            if (y0 < ph * 0.145 or y0 >= ph * 0.920) and PROMO_RE.search(txt):
+            if y0 < ph * 0.145 and PROMO_RE.search(txt):
                 continue
             has_red = any(_is_red_color(sp.get("color", 0)) for sp in spans if sp.get("text", "").strip())
             has_black = any(not _is_red_color(sp.get("color", 0)) for sp in spans if sp.get("text", "").strip())
@@ -188,9 +198,7 @@ def _page_lines_and_words(page):
 
     words = []
     for wx0, wy0, wx1, wy1, wtxt, *_ in words_raw:
-        if wy1 < ph * 0.036 or wy0 > ph * 0.943:
-            continue
-        if wy0 >= ph * 0.920 and PROMO_RE.search(wtxt):
+        if wy1 < ph * 0.036 or wy0 >= footer_y:
             continue
         wcx, wcy = (wx0 + wx1) * 0.5, (wy0 + wy1) * 0.5
         w_red = False
@@ -203,14 +211,14 @@ def _page_lines_and_words(page):
             "text": wtxt, "is_red": w_red,
         })
     words.sort(key=lambda it: (round(it["y0"], 1), it["x0"]))
-    return lines, words, pw, ph
+    return lines, words, pw, ph, footer_y
 
 
 def _detect_shifts(doc):
     """Locate every DD/MM/YYYY -> (Time) shift header across the PDF."""
     shifts = []
     for p_idx in range(len(doc)):
-        lines, _, _, _ = _page_lines_and_words(doc[p_idx])
+        lines, _, _, _, _ = _page_lines_and_words(doc[p_idx])
         for ln in lines:
             m = SHIFT_HDR_RE.search(ln["text"])
             if m:
@@ -284,13 +292,13 @@ def _render_shift_pages(doc, start_page, end_page, zoom=4.0):
     rendered = {}
     for p_idx in range(start_page, end_page + 1):
         page = doc[p_idx]
-        lines, words, pw, ph = _page_lines_and_words(page)
+        lines, words, pw, ph, footer_y = _page_lines_and_words(page)
         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
         img_rgb = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         gray = _clean_watermark_gray(img_rgb)
         draw = ImageDraw.Draw(gray)
         draw.rectangle((0, 0, gray.width, int(ph * 0.036 * zoom)), fill=255)
-        draw.rectangle((0, int(ph * 0.943 * zoom), gray.width, gray.height), fill=255)
+        draw.rectangle((0, int(footer_y * zoom), gray.width, gray.height), fill=255)
 
         word_boxes = [(w["x0"], w["y0"], w["x1"], w["y1"]) for w in words]
         ul_rects = _collect_underline_rects(page, word_boxes)
