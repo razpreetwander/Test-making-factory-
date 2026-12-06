@@ -10,6 +10,10 @@ on:
         description: 'Comma-separated 1-based pages to export as JPGs + OCR'
         required: false
         default: '1,2,3,15,25,27,28,29,30,31,55,56,58,60,100,500,1000,1677'
+      ocr_lang:
+        description: 'Tesseract OCR language pack(s)'
+        required: false
+        default: 'pan+eng'
 
 jobs:
   inspect:
@@ -23,7 +27,7 @@ jobs:
       - name: Install Tesseract OCR & Poppler
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-pan tesseract-ocr-eng poppler-utils
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-pan tesseract-ocr-hin tesseract-ocr-eng poppler-utils
 
       - name: Set up Python & install dependencies
         uses: actions/setup-python@v5
@@ -61,7 +65,8 @@ jobs:
 
           doc = fitz.open("input.pdf")
           total = len(doc)
-          print(f"Total PDF pages: {total}")
+          toc = doc.get_toc()[:60]
+          print(f"Total PDF pages: {total}, TOC entries: {len(toc)}")
 
           sample_nums = []
           for tok in "${{ github.event.inputs.sample_pages }}".split(","):
@@ -70,6 +75,7 @@ jobs:
                   sample_nums.append(int(tok))
 
           tmp_dir = tempfile.mkdtemp()
+          samples_txt = {}
           for pno in sample_nums:
               page = doc[pno - 1]
               pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
@@ -83,20 +89,21 @@ jobs:
               clean_path = os.path.join(tmp_dir, f"clean_{pno:04d}.jpg")
               r.save(clean_path, quality=88)
 
-              # Also save raw image count & text len on page
-              txt_len = len(page.get_text("text").strip())
+              raw_txt = page.get_text("text").strip()
+              samples_txt[str(pno)] = [ln.strip() for ln in raw_txt.splitlines() if ln.strip()][:60]
               imgs_cnt = len(page.get_images(full=False))
-              print(f"Page {pno}: size={img.size} txt_len={txt_len} imgs={imgs_cnt} green_ticks={len(ticks)}")
+              print(f"Page {pno}: size={img.size} txt_len={len(raw_txt)} imgs={imgs_cnt} green_ticks={len(ticks)}")
 
           doc.close()
 
+          ocr_lang = "${{ github.event.inputs.ocr_lang }}" or "pan+eng"
           def ocr_sample(pno):
               c_path = os.path.join(tmp_dir, f"clean_{pno:04d}.jpg")
               res = subprocess.run(
-                  ["tesseract", c_path, "stdout", "-l", "pan+eng", "--psm", "6"],
+                  ["tesseract", c_path, "stdout", "-l", ocr_lang, "--psm", "6"],
                   capture_output=True, text=True,
               )
-              return pno, [ln.strip() for ln in res.stdout.splitlines() if ln.strip()][:25]
+              return pno, [ln.strip() for ln in res.stdout.splitlines() if ln.strip()][:40]
 
           samples_ocr = {}
           with ProcessPoolExecutor(max_workers=4) as pool:
@@ -104,7 +111,7 @@ jobs:
                   samples_ocr[str(pno)] = lines
 
           with open("inspect_out/samples_ocr.json", "w", encoding="utf-8") as f:
-              json.dump({"total_pages": total, "samples_ocr": samples_ocr}, f, ensure_ascii=False, indent=2)
+              json.dump({"total_pages": total, "toc": toc, "samples_txt": samples_txt, "samples_ocr": samples_ocr}, f, ensure_ascii=False, indent=2)
           EOF
 
       - name: Upload Inspection Artifact
