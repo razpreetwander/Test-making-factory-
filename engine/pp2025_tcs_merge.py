@@ -282,13 +282,60 @@ def stage_split(chunks_dir, out_raw_shifts, exam_year="2025"):
                 prev_q = p1_all[idx - 1].get("q_num", "")
                 cur_n = int(cur_q) if str(cur_q).isdigit() else None
                 prev_n = int(prev_q) if str(prev_q).isdigit() else None
-                if cur_n in (1, 2) and (prev_n is None or prev_n >= 80 or prev_q in ("1100", "2100", "1700")):
+                if cur_n == 1 and (prev_n is None or prev_n >= 80 or prev_q in ("1100", "2100", "1700")):
+                    split_idx = idx
+                    break
+                if cur_n == 2 and prev_n is None and idx >= 2:
+                    p2_q = p1_all[idx - 2].get("q_num", "")
+                    p2_n = int(p2_q) if str(p2_q).isdigit() else None
+                    if p2_n is not None and p2_n >= 80:
+                        split_idx = idx - 1
+                        break
                     split_idx = idx
                     break
             if split_idx is None:
                 split_idx = max(90, len(p1_all) - 50)
             sh["paper_1"] = p1_all[:split_idx]
             sh["paper_2"] = [dict(c, section="Qualifying Paper of Punjabi Language") for c in p1_all[split_idx:]]
+
+        if 90 <= len(sh["paper_1"]) <= 100 and len({c.get("section", "") for c in sh["paper_1"]}) < 6:
+            # Interpolate missing Paper 1 section banners deterministically via card q_num
+            prev_v = 0
+            parsed = []
+            for idx_c, c_obj in enumerate(sh["paper_1"]):
+                s_digits = re.sub(r"\D", "", str(c_obj.get("q_num") or ""))
+                val = None
+                if s_digits and s_digits != "7":
+                    if len(s_digits) >= 3 and s_digits.endswith("00") and idx_c >= 88:
+                        val = 100
+                    elif len(s_digits) >= 3:
+                        val = int(s_digits[-2:]) or (100 if idx_c >= 88 else None)
+                    else:
+                        val = int(s_digits)
+                    if val is not None and (not (1 <= val <= 100) or val < prev_v - 2 or val > prev_v + 12):
+                        val = None
+                if val is not None:
+                    prev_v = val
+                parsed.append(val)
+            for idx_c in range(len(parsed)):
+                if parsed[idx_c] is None:
+                    pk = next(((j, parsed[j]) for j in range(idx_c - 1, -1, -1) if parsed[j] is not None), None)
+                    nk = next(((j, parsed[j]) for j in range(idx_c + 1, len(parsed)) if parsed[j] is not None), None)
+                    if pk and nk:
+                        parsed[idx_c] = pk[1] + round((idx_c - pk[0]) * (nk[1] - pk[1]) / (nk[0] - pk[0]))
+                    elif pk:
+                        parsed[idx_c] = min(100, pk[1] + (idx_c - pk[0]))
+                    elif nk:
+                        parsed[idx_c] = max(1, nk[1] - (nk[0] - idx_c))
+                    else:
+                        parsed[idx_c] = idx_c + 1
+            for c_obj, qv in zip(sh["paper_1"], parsed):
+                if qv <= 35: c_obj["section"] = "General Awareness"
+                elif qv <= 55: c_obj["section"] = "Quantitative Aptitude & Numerical Skills"
+                elif qv <= 75: c_obj["section"] = "Mental Ability & Logical Reasoning"
+                elif qv <= 85: c_obj["section"] = "English Language Skills"
+                elif qv <= 95: c_obj["section"] = "Punjabi Language Skills"
+                else: c_obj["section"] = "Digital Literacy & Awareness"
 
     os.makedirs(os.path.dirname(os.path.abspath(out_raw_shifts)), exist_ok=True)
     with open(out_raw_shifts, "w", encoding="utf-8") as f:

@@ -351,23 +351,26 @@ def _green_tick_row(img_rgb, opt_bounds):
 
 
 def _is_dark_cover(img_rgb):
-    """Detect dark-blue (2025) or dark-maroon (2024) cover/title pages so we skip OCR cleanly."""
+    """Detect dark-blue (2025) or dark-maroon (2023/2024) cover/title pages so we skip OCR cleanly."""
     w, h = img_rgb.size
-    samples = [img_rgb.getpixel((int(w * xf), int(h * 0.14))) for xf in (0.15, 0.25, 0.50, 0.75)]
+    pts = [(xf, 0.05) for xf in (0.12, 0.25, 0.75, 0.88)] + [(xf, 0.88) for xf in (0.12, 0.88)]
+    samples = [img_rgb.getpixel((int(w * xf), int(h * yf))) for (xf, yf) in pts]
     hits = sum(
         1 for (r, g, b) in samples
-        if (r < 75 and g < 105 and b < 145) or (r < 115 and g < 55 and b < 55)
+        if (r < 75 and g < 105 and b < 145) or (r < 145 and g < 55 and b < 55)
     )
-    return hits >= 3
+    return hits >= 4
 
 
-def _detect_mark_clusters(img_rgb, x0_frac=0.098, x1_frac=0.148):
+def _detect_mark_clusters(img_rgb, x0_frac=0.082, x1_frac=0.148):
     """Detect groups of 4 tick/cross option icons (green/red) for borderless TCS cards."""
     w, h = img_rgb.size
+    w_sc, h_sc = w / 1190.0, h / 1684.0
     px = img_rgb.load()
     x0, x1 = int(w * x0_frac), int(w * x1_frac)
+    max_bar_cnt = int((x1 - x0) * 0.80)
     rows = []
-    for y in range(int(h * 0.04), int(h * 0.945)):
+    for y in range(int(h * 0.022), int(h * 0.945)):
         g_cnt = r_cnt = 0
         g_minx = r_minx = x1
         for x in range(x0, x1):
@@ -382,50 +385,57 @@ def _detect_mark_clusters(img_rgb, x0_frac=0.098, x1_frac=0.148):
                 r_cnt += 1
                 if x < r_minx:
                     r_minx = x
-        if g_cnt >= 2 or r_cnt >= 2:
+        if (g_cnt >= 2 or r_cnt >= 2) and g_cnt <= max_bar_cnt and r_cnt <= max_bar_cnt:
             if g_cnt >= r_cnt:
                 rows.append((y, "G", g_minx))
             else:
                 rows.append((y, "R", r_minx))
 
-    # Build blobs per icon while splitting out wrapped Line-2 text that shifts >=5px left of icon head
+    # Build blobs per icon while splitting out wrapped Line-2 text that shifts leftward of icon head
     blobs = []
+    gap_y = max(4, int(4 * h_sc))
+    split_dy = int(13 * h_sc)
+    head_dy = int(12 * h_sc)
+    lshift = max(5, int(5 * w_sc))
     for y, kind, r_minx in rows:
-        if blobs and y - blobs[-1][1] <= 4 and kind == blobs[-1][2][0]:
+        if blobs and y - blobs[-1][1] <= gap_y and kind == blobs[-1][2][0]:
             b = blobs[-1]
-            # Split away wrapped Line-2 rows (>13px below blob top and shifted leftward >=5px)
-            if (y - b[0]) >= 13 and r_minx <= b[4] - 5:
+            if (y - b[0]) >= split_dy and r_minx <= b[4] - lshift:
                 blobs.append([y, y, [kind], r_minx, r_minx])
             else:
                 b[1] = y
                 b[2].append(kind)
-                if (y - b[0]) <= 12:
+                if (y - b[0]) <= head_dy:
                     b[4] = min(b[4], r_minx)
                 b[3] = min(b[3], r_minx)
         else:
             blobs.append([y, y, [kind], r_minx, r_minx])
 
-    # Drop wrapped Line-2 blobs directly below same-color icon (gap<=28px and shifted >=5px leftward)
+    # Drop wrapped Line-2 blobs directly below same-color icon
     marks = []
+    min_bh = max(3, int(3 * h_sc))
+    drop_dy = int(28 * h_sc)
     for b in blobs:
-        if (b[1] - b[0]) < 3:
+        if (b[1] - b[0]) < min_bh:
             continue
         ymid = (b[0] + b[1]) // 2
         kind = "G" if b[2].count("G") >= b[2].count("R") else "R"
         b_xmin = b[4]
-        if marks and kind == marks[-1][3] and (ymid - marks[-1][2]) <= 28 and b_xmin <= marks[-1][4] - 5:
+        if marks and kind == marks[-1][3] and (ymid - marks[-1][2]) <= drop_dy and b_xmin <= marks[-1][4] - lshift:
             continue
         marks.append((b[0], b[1], ymid, kind, b_xmin))
 
     clusters = []
+    min_gap, max_gap = int(18 * h_sc), int(225 * h_sc)
+    next_guard = int(155 * h_sc)
     i = 0
     while i + 3 < len(marks):
         ys = [marks[i + k][2] for k in range(4)]
         yboxes = [(marks[i + k][0], marks[i + k][1]) for k in range(4)]
         ks = [marks[i + k][3] for k in range(4)]
         gaps = [ys[k + 1] - ys[k] for k in range(3)]
-        if all(18 <= gp <= 220 for gp in gaps) and ks.count("G") == 1:
-            if i + 4 < len(marks) and (marks[i + 4][2] - ys[3]) < 155 and ks[0] != "G":
+        if all(min_gap <= gp <= max_gap for gp in gaps) and ks.count("G") == 1:
+            if i + 4 < len(marks) and (marks[i + 4][2] - ys[3]) < next_guard and ks[0] != "G":
                 i += 1
                 continue
             mark_x0 = min(marks[i + k][4] for k in range(4))
@@ -439,71 +449,77 @@ def _detect_mark_clusters(img_rgb, x0_frac=0.098, x1_frac=0.148):
 def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None):
     """Infer [o0, o1, o2, o3, o4] option row boundaries on borderless TCS cards."""
     w, h = mn_img.size
+    w_sc, h_sc = w / 1190.0, h / 1684.0
     px = mn_img.load()
-    y_a = max(prev_end + 4, ys[0] - 150)
-    y_b = min(int(h * 0.945), ys[3] + 130)
+    y_a = max(prev_end + 4, ys[0] - int(155 * h_sc))
+    y_b = min(int(h * 0.945), ys[3] + int(145 * h_sc))
     if x_frame is not None:
         fl, fr = x_frame
-        sc = max(0.55, min(1.0, (fr - fl) / (w * 0.882)))
+        sc = (max(0.55, min(1.0, (fr - fl) / (w * 0.882)))) * w_sc
         x_lo = max(fl + int(12 * sc), (mark_x0 - int(15 * sc)) if mark_x0 is not None else (fl + int((fr - fl) * 0.06)))
         x_hi = int(fl + (fr - fl) * 0.54)
     else:
-        x_lo_frac = 0.095 if (mark_x0 is not None and mark_x0 < int(w * 0.116)) else 0.110
+        x_lo_frac = 0.074 if (mark_x0 is not None and mark_x0 < int(w * 0.116)) else 0.110
         x_lo, x_hi = int(w * x_lo_frac), int(w * 0.535)  # strictly left of Question ID metadata box
 
     sp = []
+    gap_y = max(4, int(4 * h_sc))
     for y in range(y_a, y_b):
         if any(px[x, y] < 185 for x in range(x_lo, x_hi)):
-            if sp and y - sp[-1][1] <= 4:
+            if sp and y - sp[-1][1] <= gap_y:
                 sp[-1][1] = y
             else:
                 sp.append([y, y])
 
     tops = []
     bots = []
+    tol_m = max(4, int(4 * h_sc))
+    cand_tol = int(24 * h_sc)
+    pad_o = int(10 * h_sc)
     for k in range(4):
         yc = ys[k]
         hit = None
         for s in sp:
-            if s[0] - 4 <= yc <= s[1] + 4:
+            if s[0] - tol_m <= yc <= s[1] + tol_m:
                 hit = s
                 break
         if hit is None and sp:
             cand = min(sp, key=lambda s: abs((s[0] + s[1]) * 0.5 - yc))
-            if abs((cand[0] + cand[1]) * 0.5 - yc) <= 22:
+            if abs((cand[0] + cand[1]) * 0.5 - yc) <= cand_tol:
                 hit = cand
         if hit is not None:
             tops.append(hit[0])
             bots.append(hit[1])
         else:
-            tops.append(yc - 10)
-            bots.append(yc + 10)
+            tops.append(yc - pad_o)
+            bots.append(yc + pad_o)
 
-    # Absorb any wrapped line spans separated by >4px inside Option k before Option k+1
+    # Absorb any wrapped line spans separated inside Option k before Option k+1
     for k in range(3):
         for s in sp:
             if s[0] > bots[k] and s[1] < tops[k + 1] - 2:
                 bots[k] = max(bots[k], s[1])
+    opt4_gap, opt4_maxh = int(28 * h_sc), int(55 * h_sc)
     for s in sp:
-        if 0 < s[0] - bots[3] <= 28 and (s[1] - s[0]) <= 55:
+        if 0 < s[0] - bots[3] <= opt4_gap and (s[1] - s[0]) <= opt4_maxh:
             bots[3] = max(bots[3], s[1])
 
     o = [0, 0, 0, 0, 0]
+    pad_k = max(5, int(5 * h_sc))
     for k in range(1, 4):
         mid = (bots[k - 1] + tops[k]) // 2
-        # Clamp strictly between option mark centers if adjacent figure/text spans merged
-        lo_k = ys[k - 1] + 5
-        hi_k = max(lo_k, ys[k] - 5)
+        lo_k = ys[k - 1] + pad_k
+        hi_k = max(lo_k, ys[k] - pad_k)
         o[k] = max(lo_k, min(hi_k, mid))
-    o[4] = min(int(h * 0.945), max(bots[3], ys[3] + 10) + 6)
+    o[4] = min(int(h * 0.945), max(bots[3], ys[3] + pad_o) + int(6 * h_sc))
 
-    q_prevs = [s for s in sp if s[1] <= tops[0] - 4]
+    q_prevs = [s for s in sp if s[1] <= tops[0] - tol_m]
     if q_prevs:
         q_bot = q_prevs[-1][1]
         mid0 = (q_bot + tops[0]) // 2
-        o[0] = max(prev_end + 8, min(tops[0] - 4, max(tops[0] - 9, mid0)))
+        o[0] = max(prev_end + int(8 * h_sc), min(tops[0] - tol_m, max(tops[0] - int(9 * h_sc), mid0)))
     else:
-        o[0] = max(prev_end + 8, tops[0] - 6)
+        o[0] = max(prev_end + int(8 * h_sc), tops[0] - int(6 * h_sc))
     return o
 
 
@@ -512,11 +528,12 @@ def _segment_question_cards(img_rgb, mn_img):
     if _is_dark_cover(img_rgb):
         return [], []
     w, h = img_rgb.size
+    w_sc, h_sc = w / 1190.0, h / 1684.0
     wide_raw = _detect_h_lines(mn_img, 0.07, 0.92, min_ratio=0.96, thresh=242)
     wide246 = _detect_h_lines(mn_img, 0.08, 0.90, min_ratio=0.90, thresh=246)
     wide_ys = sorted(wide_raw)
     for wy in wide246:
-        if not any(abs(wy - w0) <= 5 for w0 in wide_ys):
+        if not any(abs(wy - w0) <= max(5, int(5 * h_sc)) for w0 in wide_ys):
             wide_ys.append(wy)
     wide_ys.sort()
 
@@ -528,14 +545,13 @@ def _segment_question_cards(img_rgb, mn_img):
         has_next = i + 1 < len(mid_ys)
         next_y = mid_ys[i + 1] if has_next else int(h * 0.965)
         gap_after = next_y - mid_ys[i]
-        req_gap = 185 if has_next else 120
+        req_gap = int((185 if has_next else 120) * h_sc)
         if gap_after >= req_gap:
             o = mid_ys[i - 4 : i + 1]
             heights = [o[k + 1] - o[k] for k in range(4)]
-            if all(20 <= hh <= 195 for hh in heights):
+            if all(int(20 * h_sc) <= hh <= int(195 * h_sc) for hh in heights):
                 ans_idx = _green_tick_row(img_rgb, o)
                 if ans_idx == -1:
-                    # Also check if there are red marks in x: 10.6%..14.2% (profile boxes have 0!)
                     px = img_rgb.load()
                     has_red = False
                     for yy in range(o[0] + 3, o[4] - 3, 2):
@@ -546,16 +562,22 @@ def _segment_question_cards(img_rgb, mn_img):
                                 break
                         if has_red:
                             break
+                    # Skip 2023 Candidate Profile tables with red Website/Telegram links spanning col 2
+                    if has_red and o[0] < int(h * 0.38):
+                        col2_red = sum(
+                            1 for yy in range(o[0] + 3, o[4] - 3, 3) for xx in range(int(w * 0.16), int(w * 0.42), 3)
+                            if px[xx, yy][0] > 125 and (px[xx, yy][0] - max(px[xx, yy][1], px[xx, yy][2])) > 35
+                        )
+                        if col2_red > int(220 * w_sc * h_sc):
+                            has_red = False
                     if not has_red:
-                        # Candidate profile table (not a question card!)
                         i += 1
                         continue
 
-                prev_card_end = (cards[-1]["o"][4] + 210) if cards else int(h * 0.031)
-                cands = [wy for wy in wide_ys if prev_card_end - 18 <= wy < o[0] - 8]
+                prev_card_end = (cards[-1]["o"][4] + int(210 * h_sc)) if cards else int(h * 0.031)
+                cands = [wy for wy in wide_ys if prev_card_end - int(18 * h_sc) <= wy < o[0] - int(8 * h_sc)]
                 card_top = cands[-1] if cands else prev_card_end
-                # Also collect any mid_ys inside [card_top, o[0]] (e.g., Comprehension + SubQuestion dividers)
-                inner_divs = [my for my in mid_ys if card_top + 12 < my < o[0] - 8]
+                inner_divs = [my for my in mid_ys if card_top + int(12 * h_sc) < my < o[0] - int(8 * h_sc)]
                 cards.append({
                     "card_top": card_top,
                     "prev_end": prev_card_end,
@@ -570,16 +592,15 @@ def _segment_question_cards(img_rgb, mn_img):
         i += 1
 
     # Detect borderless cards whose green/red option mark clusters are not covered by bordered cards
-    # Scan standard (0.098..0.148) plus shifted-right (0.135..0.172 for shifts like Shift 14)
-    for x_m0, x_m1 in ((0.098, 0.148), (0.135, 0.172)):
+    for x_m0, x_m1 in ((0.082, 0.124), (0.110, 0.148), (0.135, 0.172)):
         for ys, yboxes, gidx, mark_x0 in _detect_mark_clusters(img_rgb, x0_frac=x_m0, x1_frac=x_m1):
-            if any(c["o"][0] - 12 <= ys[1] and ys[2] <= c["o"][4] + 12 for c in cards):
+            if any(c["o"][0] - int(12 * h_sc) <= ys[1] and ys[2] <= c["o"][4] + int(12 * h_sc) for c in cards):
                 continue
-            prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - 12]
-            prev_end = (max(prior_o4) + 205) if prior_o4 else int(h * 0.031)
-            prev_end = min(prev_end, max(int(h * 0.031), ys[0] - 26))
+            prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - int(12 * h_sc)]
+            prev_end = (max(prior_o4) + int(205 * h_sc)) if prior_o4 else int(h * 0.031)
+            prev_end = min(prev_end, max(int(h * 0.031), ys[0] - int(26 * h_sc)))
             o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0)
-            cands = [wy for wy in wide_ys if prev_end - 18 <= wy < o[0] - 8]
+            cands = [wy for wy in wide_ys if prev_end - int(18 * h_sc) <= wy < o[0] - int(8 * h_sc)]
             card_top = cands[-1] if cands else prev_end
             cards.append({
                 "card_top": card_top,
@@ -600,22 +621,22 @@ def _segment_question_cards(img_rgb, mn_img):
         fl = next((x for x in range(int(w * 0.10), int(w * 0.35)) if sum(1 for y in range(y_lo_v, y_hi_v, 3) if px_mn[x, y] < 245) > v_req), None)
         fr = next((x for x in range(int(w * 0.90), int(w * 0.65), -1) if sum(1 for y in range(y_lo_v, y_hi_v, 3) if px_mn[x, y] < 245) > v_req), None)
         if fl is not None and fr is not None and fr - fl >= int(w * 0.45):
-            nw_raw = _detect_h_lines(mn_img, (fl + 18) / float(w), (fr - 18) / float(w), min_ratio=0.90, thresh=246)
+            nw_raw = _detect_h_lines(mn_img, (fl + int(18 * w_sc)) / float(w), (fr - int(18 * w_sc)) / float(w), min_ratio=0.90, thresh=246)
             for wy in nw_raw:
-                if not any(abs(wy - w0) <= 5 for w0 in wide_ys):
+                if not any(abs(wy - w0) <= max(5, int(5 * h_sc)) for w0 in wide_ys):
                     wide_ys.append(wy)
             wide_ys.sort()
             sc_nf = max(0.55, min(1.0, (fr - fl) / (w * 0.882)))
             mx_lo = (fl + int((fr - fl) * 0.055)) / float(w)
             mx_hi = (fl + int((fr - fl) * 0.112)) / float(w)
             for ys, yboxes, gidx, mark_x0 in _detect_mark_clusters(img_rgb, x0_frac=mx_lo, x1_frac=mx_hi):
-                if any(c["o"][0] - 12 <= ys[1] and ys[2] <= c["o"][4] + 12 for c in cards):
+                if any(c["o"][0] - int(12 * h_sc) <= ys[1] and ys[2] <= c["o"][4] + int(12 * h_sc) for c in cards):
                     continue
-                prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - 12]
-                prev_end = (max(prior_o4) + int(205 * sc_nf)) if prior_o4 else int(h * 0.031)
-                prev_end = min(prev_end, max(int(h * 0.031), ys[0] - 26))
+                prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - int(12 * h_sc)]
+                prev_end = (max(prior_o4) + int(205 * sc_nf * h_sc)) if prior_o4 else int(h * 0.031)
+                prev_end = min(prev_end, max(int(h * 0.031), ys[0] - int(26 * h_sc)))
                 o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0, x_frame=(fl, fr))
-                cands = [wy for wy in wide_ys if prev_end - 18 <= wy < o[0] - 8]
+                cands = [wy for wy in wide_ys if prev_end - int(18 * h_sc) <= wy < o[0] - int(8 * h_sc)]
                 card_top = cands[-1] if cands else prev_end
                 cards.append({
                     "card_top": card_top,
@@ -633,38 +654,38 @@ def _segment_question_cards(img_rgb, mn_img):
     if wide_ys:
         px_mn2 = mn_img.load()
         cand_boxes = []
-        if wide_ys[0] - int(h * 0.031) >= 165:
+        min_box_h = int(165 * h_sc)
+        if wide_ys[0] - int(h * 0.031) >= min_box_h:
             cand_boxes.append((int(h * 0.031), wide_ys[0]))
         for ji in range(len(wide_ys) - 1):
-            if wide_ys[ji + 1] - wide_ys[ji] >= 165:
+            if wide_ys[ji + 1] - wide_ys[ji] >= min_box_h:
                 cand_boxes.append((wide_ys[ji], wide_ys[ji + 1]))
-        if int(h * 0.945) - wide_ys[-1] >= 165:
+        if int(h * 0.945) - wide_ys[-1] >= min_box_h:
             cand_boxes.append((wide_ys[-1], int(h * 0.945)))
         for ya, yb in cand_boxes:
-            if any(ya - 15 <= c["o"][0] <= yb for c in cards):
+            if any(ya - int(15 * h_sc) <= c["o"][0] <= yb for c in cards):
                 continue
-            # Exclude Candidate Profile grid tables (vertical border lines inside x=18%..30%)
-            y_v0, y_v1 = ya + 12, yb - 12
+            y_v0, y_v1 = ya + int(12 * h_sc), yb - int(12 * h_sc)
             v_spans = max(1, (y_v1 - y_v0) // 4)
             if any(sum(1 for yy in range(y_v0, y_v1, 4) if px_mn2[xx, yy] < 220) >= int(v_spans * 0.55) for xx in range(int(w * 0.18), int(w * 0.30), 2)):
                 continue
-            for c_lo_f, c_hi_f, g_lo_f, g_hi_f in ((0.115, 0.128, 0.128, 0.132), (0.132, 0.146, 0.146, 0.151)):
+            for c_lo_f, c_hi_f, g_lo_f, g_hi_f in ((0.105, 0.123, 0.123, 0.128), (0.115, 0.128, 0.128, 0.132), (0.132, 0.146, 0.146, 0.151)):
                 c_lo, c_hi = int(w * c_lo_f), int(w * c_hi_f)
                 g_lo, g_hi = int(w * g_lo_f), int(w * g_hi_f)
                 raw_sp = []
-                for yy in range(ya + 32, yb - 55):
+                for yy in range(ya + int(32 * h_sc), yb - int(55 * h_sc)):
                     if any(px_mn2[xx, yy] < 195 for xx in range(c_lo, c_hi)):
-                        if raw_sp and yy - raw_sp[-1][1] <= 3:
+                        if raw_sp and yy - raw_sp[-1][1] <= max(3, int(3 * h_sc)):
                             raw_sp[-1][1] = yy
                         else:
                             raw_sp.append([yy, yy])
                 filt_sp = []
                 for s0, s1 in raw_sp:
-                    if not (8 <= s1 - s0 <= 26):
+                    if not (int(8 * h_sc) <= s1 - s0 <= int(28 * h_sc)):
                         continue
-                    if sum(1 for yy in range(s0, s1 + 1) for xx in range(g_lo, g_hi + 1) if px_mn2[xx, yy] < 200) > 1:
+                    if sum(1 for yy in range(s0, s1 + 1) for xx in range(g_lo, g_hi + 1) if px_mn2[xx, yy] < 200) > int(2 * h_sc):
                         continue
-                    if sum(1 for yy in range(s0, s1 + 1) for xx in range(max(0, c_lo - 7), c_lo - 1) if px_mn2[xx, yy] < 185) > 2:
+                    if sum(1 for yy in range(s0, s1 + 1) for xx in range(max(0, c_lo - int(7 * w_sc)), c_lo - 1) if px_mn2[xx, yy] < 185) > int(2 * h_sc):
                         continue
                     if any(px_mn2[xx, yy] < 200 for yy in range(s0, s1 + 1) for xx in range(g_hi + 2, int(w * 0.50), 2)):
                         filt_sp.append((s0, s1))
@@ -672,8 +693,9 @@ def _segment_question_cards(img_rgb, mn_img):
                 for si in range(len(filt_sp) - 3):
                     g4 = filt_sp[si : si + 4]
                     ys4 = [(a + b) // 2 for a, b in g4]
-                    if all(22 <= ys4[k + 1] - ys4[k] <= 190 for k in range(3)):
+                    if all(int(22 * h_sc) <= ys4[k + 1] - ys4[k] <= int(195 * h_sc) for k in range(3)):
                         o = _borderless_card_bounds(mn_img, ys4, ya, mark_x0=c_lo)
+                        is_2023_col = c_lo_f < 0.112
                         cards.append({
                             "card_top": ya,
                             "prev_end": ya,
@@ -683,9 +705,9 @@ def _segment_question_cards(img_rgb, mn_img):
                             "borderless": True,
                             "no_icon": True,
                             "opt_x0_px": g_hi - 1,
-                            "q_x0_px": c_lo - 4,
-                            "qnum_x0_px": max(int(w * 0.065), c_lo - 50),
-                            "qnum_x1_px": c_lo - 8,
+                            "q_x0_px": int(w * 0.075) if is_2023_col else (c_lo - int(4 * w_sc)),
+                            "qnum_x0_px": max(int(w * 0.045 if is_2023_col else 0.065), c_lo - int(55 * w_sc)),
+                            "qnum_x1_px": int(w * 0.072) if is_2023_col else (c_lo - int(8 * w_sc)),
                             "mark_ys": None,
                             "mark_x0": c_lo,
                         })
@@ -702,11 +724,11 @@ def _segment_question_cards(img_rgb, mn_img):
             prev_c = cards[idx - 1]
             p_frame = prev_c.get("frame")
             p_sc = max(0.55, min(1.0, (p_frame[1] - p_frame[0]) / (w * 0.882))) if p_frame else 1.0
-            prev_e = prev_c["o"][4] + (int(200 * p_sc) if prev_c.get("borderless") else 210)
-            prev_e = min(prev_e, max(int(h * 0.031), c["o"][0] - 20))
+            prev_e = prev_c["o"][4] + (int(200 * p_sc * h_sc) if prev_c.get("borderless") else int(210 * h_sc))
+            prev_e = min(prev_e, max(int(h * 0.031), c["o"][0] - int(20 * h_sc)))
         c["prev_end"] = prev_e
         if c.get("borderless"):
-            cands = [wy for wy in wide_ys if prev_e - 18 <= wy < c["o"][0] - 8]
+            cands = [wy for wy in wide_ys if prev_e - int(18 * h_sc) <= wy < c["o"][0] - int(8 * h_sc)]
             if cands:
                 c["card_top"] = cands[-1]
 
@@ -817,7 +839,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
     # Check top profile box if page has Exam Date / Exam Shift (always above first card when first card starts low)
     first_card_top = cards[0]["card_top"] if cards else int(h * 0.90)
     if first_card_top > int(h * 0.25):
-        prof_box = _sbox(int(w * 0.06), int(h * 0.14), int(w * 0.78), min(first_card_top - 4, int(h * 0.66)))
+        prof_box = _sbox(int(w * 0.06), int(h * 0.09), int(w * 0.78), min(first_card_top - 4, int(h * 0.66)))
         prof_clean = _strip_table_lines(neutral_ocr35.crop(prof_box))
         prof_txt = _ocr_crop_text(prof_clean, tmp_crop, lang="eng", psm="6")
         m_date = re.search(r"Exam\s*Date\s*[:\-]?\s*([0-9OlI/\-\.]{6,14})", prof_txt, re.I)
@@ -859,10 +881,11 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
         re.I,
     )
 
+    w_sc, h_sc = w / 1190.0, h / 1684.0
     for c_idx, card in enumerate(cards):
         fl, fr = card.get("frame", (0, w))
         is_narrow = (fl > int(w * 0.08)) or (fr < int(w * 0.92))
-        sc = max(0.55, min(1.0, (fr - fl) / (w * 0.882))) if is_narrow else 1.0
+        sc = (max(0.55, min(1.0, (fr - fl) / (w * 0.882))) if is_narrow else 1.0) * w_sc
         bl_mx0 = card.get("mark_x0")
         card_x1_px = (fr - int(16 * sc)) if is_narrow else int(w * 0.92)
         if card.get("no_icon"):
@@ -874,13 +897,13 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             punct_x0_frac = opt_x0_frac
             opt_diag_x0_frac, opt_diag_x1_frac = opt_x0_frac, 0.56
         elif card.get("borderless") and bl_mx0 is not None:
-            shifted_2025 = (not is_narrow) and bl_mx0 < int(w * 0.106)
-            qnum_x0_px = max(fl + int(16 * sc), bl_mx0 - int(55 * sc))
-            qnum_x1_px = bl_mx0 - (int(22 * sc) if shifted_2025 else int(18 * sc))
-            q_x0_px = int(w * 0.080) if shifted_2025 else (bl_mx0 - int(15 * sc))
-            mask_lo_frac = max(fl + int(10 * sc), bl_mx0 - int(4 * sc)) / float(w)
-            mask_hi_frac = (bl_mx0 + int(38 * sc)) / float(w)
-            opt_x0_frac = 0.096 if shifted_2025 else (max(fl + int(12 * sc), bl_mx0 - int(15 * sc)) / float(w))
+            is_shifted_left = (not is_narrow) and bl_mx0 < int(w * 0.11)
+            qnum_x0_px = max(fl + int(12 * sc), bl_mx0 - int(58 * sc))
+            qnum_x1_px = bl_mx0 - int(17 * sc)
+            q_x0_px = bl_mx0 - (int(20 * sc) if is_shifted_left else int(16 * sc))
+            mask_lo_frac = max(fl + int(8 * sc), bl_mx0 - int(4 * sc)) / float(w)
+            mask_hi_frac = (bl_mx0 + int(40 * sc)) / float(w)
+            opt_x0_frac = max(fl + int(10 * sc), bl_mx0 - int(18 * sc)) / float(w)
             opt_x1_frac = ((fr - int(16 * sc)) / float(w)) if is_narrow else 0.900
             punct_x0_frac = mask_hi_frac
             opt_diag_x0_frac = mask_hi_frac
@@ -902,15 +925,15 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
         # Scan gap between previous card end (or profile box bottom) and card_top for Section banners!
         scan_banner_top = max(int(h * 0.031), gap_top)
         if c_idx == 0 and first_card_top > int(h * 0.25):
-            below_prof = [wy for wy in wide_ys if int(h * 0.26) < wy <= card_top - 24]
+            below_prof = [wy for wy in wide_ys if int(h * 0.26) < wy <= card_top - int(24 * h_sc)]
             if below_prof:
                 scan_banner_top = below_prof[-1]
             else:
-                scan_banner_top = max(int(h * 0.26), card_top - 75)
+                scan_banner_top = max(int(h * 0.26), card_top - int(75 * h_sc))
 
-        if card_top - scan_banner_top >= 24:
-            bx0_px = (fl + 12) if is_narrow else int(w * 0.06)
-            bx1_px = (fr - 12) if is_narrow else int(w * 0.84)
+        if card_top - scan_banner_top >= int(24 * h_sc):
+            bx0_px = (fl + int(12 * w_sc)) if is_narrow else int(w * 0.06)
+            bx1_px = (fr - int(12 * w_sc)) if is_narrow else int(w * 0.84)
             banner_crop = banner_bw35.crop(_sbox(bx0_px, scan_banner_top + 2, bx1_px, card_top - 2))
             b_txt = _ocr_crop_text(banner_crop, tmp_crop, lang="eng", psm="6")
             for bln in b_txt.splitlines():
@@ -964,10 +987,10 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
         # Question text vs Diagram separation using vertical dark stroke run (>=55px = diagram)
         q_top_2x = q_y0 + 4
         q_bot_2x = max(q_top_2x + 8, o[0] - 4)
-        q_run, diag_y0 = _max_vert_run_y0(mn_img, q_x0_frac, q_top_2x, q_run_x1_frac, q_bot_2x, min_run=55, thresh=175)
+        q_run, diag_y0 = _max_vert_run_y0(mn_img, q_x0_frac, q_top_2x, q_run_x1_frac, q_bot_2x, min_run=int(55 * h_sc), thresh=175)
         q_ocr_bot_2x = q_bot_2x
-        if diag_y0 is not None and diag_y0 >= q_top_2x + 14:
-            q_ocr_bot_2x = min(q_bot_2x, max(q_top_2x + 10, diag_y0 - 4))
+        if diag_y0 is not None and diag_y0 >= q_top_2x + int(14 * h_sc):
+            q_ocr_bot_2x = min(q_bot_2x, max(q_top_2x + int(10 * h_sc), diag_y0 - 4))
 
         q_box35 = _sbox(q_x0_px, q_top_2x, card_x1_px, q_ocr_bot_2x)
         q_crop = neutral_ocr35.crop(q_box35)
@@ -1090,9 +1113,10 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
         for k in range(4):
             oy0, oy1 = o[k] + 3, o[k + 1] - 3
             row_h = oy1 - oy0
-            opt_run, _ = _max_vert_run_y0(mn_img, opt_diag_x0_frac, oy0, opt_diag_x1_frac, oy1, min_run=32, thresh=175)
-            if opt_run >= 32:
-                o_box = _tight_ink_box(mn_img, oy0, oy1, opt_diag_x0_frac, opt_diag_x1_frac, min_w=26, min_h=26)
+            min_optr = int(32 * h_sc)
+            opt_run, _ = _max_vert_run_y0(mn_img, opt_diag_x0_frac, oy0, opt_diag_x1_frac, oy1, min_run=min_optr, thresh=175)
+            if opt_run >= min_optr:
+                o_box = _tight_ink_box(mn_img, oy0, oy1, opt_diag_x0_frac, opt_diag_x1_frac, min_w=int(26 * w_sc), min_h=int(26 * h_sc))
                 if o_box:
                     if upload_images and cloud_ready():
                         opt_urls[k] = upload_bytes(
@@ -1116,8 +1140,8 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 mask_hi = mask_hi_frac
                 mx0 = max(0, int(round(w * mask_lo * sx)) - bx0)
                 mx1 = min(im_crop.size[0], int(round(w * mask_hi * sx)) - bx0)
-                my0 = max(0, int(round((iy0 - 4) * sy)) - by0)
-                my1 = min(im_crop.size[1], int(round((iy1 + 4) * sy)) - by0)
+                my0 = max(0, int(round((iy0 - int(4 * h_sc)) * sy)) - by0)
+                my1 = min(im_crop.size[1], int(round((iy1 + int(4 * h_sc)) * sy)) - by0)
                 if mx1 > mx0 and my1 > my0:
                     out_im = im_crop.copy()
                     ImageDraw.Draw(out_im).rectangle((mx0, my0, mx1, my1), fill=255)
@@ -1133,7 +1157,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 return re.sub(r"\s+", " ", s1).strip()
 
             o_crop = _mask_mark(cleaned_ocr35.crop(o_box35))
-            psm_mode = "7" if row_h <= 46 else "6"
+            psm_mode = "7" if row_h <= int(48 * h_sc) else "6"
             alt_psm = "6" if psm_mode == "7" else "7"
             o_txt = _ocr_crop_text(o_crop, tmp_crop, lang=opt_lang, psm=psm_mode)
             if not o_txt.strip():
@@ -1229,9 +1253,9 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
         })
 
     # Scan trailing area below last card for next Section banner (e.g. Mental Ability banner at bottom of page!)
-    tail_top = (cards[-1]["o"][4] + (200 if cards[-1].get("borderless") else 205)) if cards else int(h * 0.031)
+    tail_top = (cards[-1]["o"][4] + int((200 if cards[-1].get("borderless") else 205) * h_sc)) if cards else int(h * 0.031)
     tail_bot = int(h * 0.945)
-    if tail_bot - tail_top >= 24:
+    if tail_bot - tail_top >= int(24 * h_sc):
         tail_crop = banner_bw35.crop(_sbox(int(w * 0.06), tail_top, int(w * 0.84), tail_bot))
         t_txt = _ocr_crop_text(tail_crop, tmp_crop, lang="eng", psm="6")
         for bln in t_txt.splitlines():
