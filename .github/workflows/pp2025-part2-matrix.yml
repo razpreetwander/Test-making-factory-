@@ -39,6 +39,14 @@ on:
         description: 'Output ZIP filename'
         required: false
         default: 'Punjab_Police_2025_Part2_Tests.zip'
+      base_chunks_url:
+        description: 'Optional URL to tar.gz of base OCR chunks for fast partial repatch'
+        required: false
+        default: ''
+      repatch_manifest_url:
+        description: 'Optional URL to JSON list of page numbers to re-OCR and overlay onto base chunks'
+        required: false
+        default: ''
 
 jobs:
   plan:
@@ -57,6 +65,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          REPATCH_URL="${{ github.event.inputs.repatch_manifest_url }}"
+          if [ -n "$REPATCH_URL" ]; then
+            if [[ "$REPATCH_URL" =~ https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+) ]]; then
+              gh release download "${BASH_REMATCH[2]}" --repo "${BASH_REMATCH[1]}" --pattern "${BASH_REMATCH[3]}" --output repatch_pages.json
+            else
+              curl -L --fail -A "Mozilla/5.0" -o repatch_pages.json "$REPATCH_URL"
+            fi
+            python3 - << 'EOF'
+          import json, math, os
+          pages = sorted(set(int(x) for x in json.load(open("repatch_pages.json"))))
+          n_jobs = min(8, max(1, len(pages)))
+          chunks = []
+          for i in range(n_jobs):
+              sub = pages[i::n_jobs]
+              if sub:
+                  chunks.append({"idx": i, "start": sub[0], "end": sub[-1], "pages_list": ",".join(str(p) for p in sub)})
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"total_pages={len(pages)}\n")
+              fh.write(f"chunks={json.dumps(chunks)}\n")
+          print(f"Planned {len(chunks)} repatch chunks for {len(pages)} pages")
+          EOF
+            exit 0
+          fi
           PDF_URL="${{ github.event.inputs.pdf_url }}"
           if [[ "$PDF_URL" =~ https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+) ]]; then
             gh release download "${BASH_REMATCH[2]}" --repo "${BASH_REMATCH[1]}" --pattern "${BASH_REMATCH[3]}" --output input.pdf
@@ -69,7 +100,7 @@ jobs:
           total = len(doc)
           doc.close()
           if "${{ github.event.inputs.test_shift1_only }}" == "true":
-              chunks = [{"idx": 0, "start": 1, "end": min(60, total)}]
+              chunks = [{"idx": 0, "start": 1, "end": min(60, total), "pages_list": ""}]
           else:
               n_jobs = 15
               step = math.ceil(total / n_jobs)
@@ -78,7 +109,7 @@ jobs:
                   st = i * step + 1
                   en = min(total, (i + 1) * step)
                   if st <= en:
-                      chunks.append({"idx": i, "start": st, "end": en})
+                      chunks.append({"idx": i, "start": st, "end": en, "pages_list": ""})
           with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
               fh.write(f"total_pages={total}\n")
               fh.write(f"chunks={json.dumps(chunks)}\n")
@@ -122,14 +153,24 @@ jobs:
             UP_FLAG="--upload-images"
           fi
           mkdir -p chunks_out
-          python3 engine/pp2025_tcs_worker.py \
-            --pdf input.pdf \
-            --start-page "${{ matrix.chunk.start }}" \
-            --end-page "${{ matrix.chunk.end }}" \
-            --workers 4 \
-            $UP_FLAG \
-            --cloud-folder "${{ github.event.inputs.cloud_folder }}" \
-            --out "chunks_out/chunk_${{ matrix.chunk.idx }}.json"
+          if [ -n "${{ matrix.chunk.pages_list }}" ]; then
+            python3 engine/pp2025_tcs_worker.py \
+              --pdf input.pdf \
+              --pages-list "${{ matrix.chunk.pages_list }}" \
+              --workers 4 \
+              $UP_FLAG \
+              --cloud-folder "${{ github.event.inputs.cloud_folder }}" \
+              --out "chunks_out/patch_${{ matrix.chunk.idx }}.json"
+          else
+            python3 engine/pp2025_tcs_worker.py \
+              --pdf input.pdf \
+              --start-page "${{ matrix.chunk.start }}" \
+              --end-page "${{ matrix.chunk.end }}" \
+              --workers 4 \
+              $UP_FLAG \
+              --cloud-folder "${{ github.event.inputs.cloud_folder }}" \
+              --out "chunks_out/chunk_${{ matrix.chunk.idx }}.json"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: pp2025-ocr-${{ github.run_number }}-${{ matrix.chunk.idx }}
@@ -151,9 +192,21 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: pp2025-ocr-${{ github.run_number }}-*
-          path: all_chunks
+          path: all_chunks/99_patch
       - id: mk_batches
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          BASE_URL="${{ github.event.inputs.base_chunks_url }}"
+          if [ -n "$BASE_URL" ]; then
+            mkdir -p all_chunks/00_base
+            if [[ "$BASE_URL" =~ https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?]+) ]]; then
+              gh release download "${BASH_REMATCH[2]}" --repo "${BASH_REMATCH[1]}" --pattern "${BASH_REMATCH[3]}" --output base_chunks.tar.gz
+            else
+              curl -L --fail -A "Mozilla/5.0" -o base_chunks.tar.gz "$BASE_URL"
+            fi
+            tar -xzf base_chunks.tar.gz -C all_chunks/00_base
+          fi
           mkdir -p work_meta
           python3 engine/pp2025_tcs_merge.py --stage split --chunks-dir all_chunks --raw-shifts work_meta/raw_shifts.json --exam-year "${{ github.event.inputs.exam_year }}"
           python3 - << 'EOF'
@@ -161,7 +214,7 @@ jobs:
           with open("work_meta/raw_shifts.json") as f:
               d = json.load(f)
           n = d["total_shifts"]
-          n_workers = 1 if n <= 5 else 8
+          n_workers = 1 if n <= 5 else 10
           step = math.ceil(n / n_workers)
           batches = []
           for i in range(n_workers):

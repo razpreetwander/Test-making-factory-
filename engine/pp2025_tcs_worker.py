@@ -81,7 +81,7 @@ def _clean_ocr_image35(img_rgb35):
     mn_opt = ImageChops.lighter(mn, wm_opt)
     cleaned_ocr = mn_opt.point(lambda p: 255 if p > 218 else max(0, min(255, int((p - 25) * 255 / 193))))
 
-    banner_bw = mn_no_pink.point(lambda p: 255 if p > 215 else 0)
+    banner_bw = mn_no_pink.point(lambda p: 255 if p > 224 else 0)
     boost_bw = mn_opt.point(lambda p: 255 if p > 218 else (0 if p < 165 else int((p - 165) * 4.5)))
 
     for im in (cleaned_ocr, banner_bw, boost_bw, neutral_ocr):
@@ -570,25 +570,27 @@ def _segment_question_cards(img_rgb, mn_img):
         i += 1
 
     # Detect borderless cards whose green/red option mark clusters are not covered by bordered cards
-    for ys, yboxes, gidx, mark_x0 in _detect_mark_clusters(img_rgb):
-        if any(c["o"][0] - 12 <= ys[1] and ys[2] <= c["o"][4] + 12 for c in cards):
-            continue
-        prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - 12]
-        prev_end = (max(prior_o4) + 205) if prior_o4 else int(h * 0.031)
-        prev_end = min(prev_end, max(int(h * 0.031), ys[0] - 26))
-        o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0)
-        cands = [wy for wy in wide_ys if prev_end - 18 <= wy < o[0] - 8]
-        card_top = cands[-1] if cands else prev_end
-        cards.append({
-            "card_top": card_top,
-            "prev_end": prev_end,
-            "o": o,
-            "inner_divs": [],
-            "correct_idx": gidx,
-            "borderless": True,
-            "mark_ys": yboxes,
-            "mark_x0": mark_x0,
-        })
+    # Scan standard (0.098..0.148) plus shifted-right (0.135..0.172 for shifts like Shift 14)
+    for x_m0, x_m1 in ((0.098, 0.148), (0.135, 0.172)):
+        for ys, yboxes, gidx, mark_x0 in _detect_mark_clusters(img_rgb, x0_frac=x_m0, x1_frac=x_m1):
+            if any(c["o"][0] - 12 <= ys[1] and ys[2] <= c["o"][4] + 12 for c in cards):
+                continue
+            prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - 12]
+            prev_end = (max(prior_o4) + 205) if prior_o4 else int(h * 0.031)
+            prev_end = min(prev_end, max(int(h * 0.031), ys[0] - 26))
+            o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0)
+            cands = [wy for wy in wide_ys if prev_end - 18 <= wy < o[0] - 8]
+            card_top = cands[-1] if cands else prev_end
+            cards.append({
+                "card_top": card_top,
+                "prev_end": prev_end,
+                "o": o,
+                "inner_divs": [],
+                "correct_idx": gidx,
+                "borderless": True,
+                "mark_ys": yboxes,
+                "mark_x0": mark_x0,
+            })
 
     if not cards:
         # Fallback for centered narrow TCS cards (e.g. x=198..993 on w=1190, ~75% frame width)
@@ -626,6 +628,71 @@ def _segment_question_cards(img_rgb, mn_img):
                     "mark_x0": mark_x0,
                     "frame": (fl, fr),
                 })
+
+    # Fallback for discrepancy / full-marks black-text cards (no colored tick/cross icons inside wide_ys card box)
+    if wide_ys:
+        px_mn2 = mn_img.load()
+        cand_boxes = []
+        if wide_ys[0] - int(h * 0.031) >= 165:
+            cand_boxes.append((int(h * 0.031), wide_ys[0]))
+        for ji in range(len(wide_ys) - 1):
+            if wide_ys[ji + 1] - wide_ys[ji] >= 165:
+                cand_boxes.append((wide_ys[ji], wide_ys[ji + 1]))
+        if int(h * 0.945) - wide_ys[-1] >= 165:
+            cand_boxes.append((wide_ys[-1], int(h * 0.945)))
+        for ya, yb in cand_boxes:
+            if any(ya - 15 <= c["o"][0] <= yb for c in cards):
+                continue
+            # Exclude Candidate Profile grid tables (vertical border lines inside x=18%..30%)
+            y_v0, y_v1 = ya + 12, yb - 12
+            v_spans = max(1, (y_v1 - y_v0) // 4)
+            if any(sum(1 for yy in range(y_v0, y_v1, 4) if px_mn2[xx, yy] < 220) >= int(v_spans * 0.55) for xx in range(int(w * 0.18), int(w * 0.30), 2)):
+                continue
+            for c_lo_f, c_hi_f, g_lo_f, g_hi_f in ((0.115, 0.128, 0.128, 0.132), (0.132, 0.146, 0.146, 0.151)):
+                c_lo, c_hi = int(w * c_lo_f), int(w * c_hi_f)
+                g_lo, g_hi = int(w * g_lo_f), int(w * g_hi_f)
+                raw_sp = []
+                for yy in range(ya + 32, yb - 55):
+                    if any(px_mn2[xx, yy] < 195 for xx in range(c_lo, c_hi)):
+                        if raw_sp and yy - raw_sp[-1][1] <= 3:
+                            raw_sp[-1][1] = yy
+                        else:
+                            raw_sp.append([yy, yy])
+                filt_sp = []
+                for s0, s1 in raw_sp:
+                    if not (8 <= s1 - s0 <= 26):
+                        continue
+                    if sum(1 for yy in range(s0, s1 + 1) for xx in range(g_lo, g_hi + 1) if px_mn2[xx, yy] < 200) > 1:
+                        continue
+                    if sum(1 for yy in range(s0, s1 + 1) for xx in range(max(0, c_lo - 7), c_lo - 1) if px_mn2[xx, yy] < 185) > 2:
+                        continue
+                    if any(px_mn2[xx, yy] < 200 for yy in range(s0, s1 + 1) for xx in range(g_hi + 2, int(w * 0.50), 2)):
+                        filt_sp.append((s0, s1))
+                found_ni = False
+                for si in range(len(filt_sp) - 3):
+                    g4 = filt_sp[si : si + 4]
+                    ys4 = [(a + b) // 2 for a, b in g4]
+                    if all(22 <= ys4[k + 1] - ys4[k] <= 190 for k in range(3)):
+                        o = _borderless_card_bounds(mn_img, ys4, ya, mark_x0=c_lo)
+                        cards.append({
+                            "card_top": ya,
+                            "prev_end": ya,
+                            "o": o,
+                            "inner_divs": [],
+                            "correct_idx": 0,
+                            "borderless": True,
+                            "no_icon": True,
+                            "opt_x0_px": g_hi - 1,
+                            "q_x0_px": c_lo - 4,
+                            "qnum_x0_px": max(int(w * 0.065), c_lo - 50),
+                            "qnum_x1_px": c_lo - 8,
+                            "mark_ys": None,
+                            "mark_x0": c_lo,
+                        })
+                        found_ni = True
+                        break
+                if found_ni:
+                    break
 
     cards.sort(key=lambda c: c["o"][0])
     for idx, c in enumerate(cards):
@@ -683,13 +750,34 @@ def _recognize_punct_opt(mn_img, cleaned_ocr35, sbox_fn, tmp_crop, x0_frac, oy0,
     p10 = _ocr_crop_text(crop35, tmp_crop, lang="eng", psm="10").strip()
     if len(vcomps) == 2 and bw <= 6:
         return ";" if p10 == ";" else ":"
+    if len(vcomps) == 2 and bw >= 6 and bh <= 12:
+        return "="
+    if p10 in ("x", "X", "*"):
+        return "×"
+    if 4 <= bw <= 16 and 4 <= bh <= 14 and len(vcomps) == 1:
+        mid_x, mid_y = (bx0 + bx1) // 2, (by0 + by1) // 2
+        top_dark = sum(1 for xx in range(bx0, bx1 + 1) if any(px[xx, yy] < 210 for yy in range(by0, min(by1 + 1, by0 + 3))))
+        bot_dark = sum(1 for xx in range(bx0, bx1 + 1) if any(px[xx, yy] < 210 for yy in range(max(by0, by1 - 2), by1 + 1)))
+        mid_bright = sum(1 for xx in range(bx0, bx1 + 1) if px[xx, mid_y] >= 165)
+        if top_dark >= int(bw * 0.65) and bot_dark >= int(bw * 0.65) and mid_bright >= int(bw * 0.65) and px[mid_x, mid_y] >= 165:
+            return "="
+        v_mid = sum(1 for yy in range(by0, by1 + 1) if any(px[xx, yy] < 205 for xx in range(max(bx0, mid_x - 1), min(bx1 + 1, mid_x + 2))))
+        h_mid = sum(1 for xx in range(bx0, bx1 + 1) if any(px[xx, yy] < 205 for yy in range(max(by0, mid_y - 1), min(by1 + 1, mid_y + 2))))
+        corner_dark = sum(
+            1 for cx, cy in ((bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1))
+            if any(px[xx, yy] < 195 for xx in range(max(bx0, cx - 1), min(bx1 + 1, cx + 2)) for yy in range(max(by0, cy - 1), min(by1 + 1, cy + 2)))
+        )
+        if v_mid >= int(bh * 0.70) and h_mid >= int(bw * 0.70) and corner_dark <= 1:
+            return "+"
+        if corner_dark >= 3 and px[mid_x, by0] >= 180 and px[bx0, mid_y] >= 180:
+            return "×"
     if bw >= bh + 2 and bh <= 4 and bw >= 4:
         return "-"
     if bw <= 4 and bh <= 3:
         return "."
     if bw <= 5 and 3 <= bh <= 7 and p10 not in ("!", "?", ":", ";"):
         return ","
-    if p10 in ("?", "!", ":", ";", "-", ",", "."):
+    if p10 in ("?", "!", ":", ";", "-", ",", ".", "=", "+", "×", "÷", "√", "/"):
         return p10
     if bw <= 4 and bh >= 8 and not current_txt:
         return "।"
@@ -728,7 +816,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
 
     # Check top profile box if page has Exam Date / Exam Shift (always above first card when first card starts low)
     first_card_top = cards[0]["card_top"] if cards else int(h * 0.90)
-    if first_card_top > int(h * 0.35):
+    if first_card_top > int(h * 0.25):
         prof_box = _sbox(int(w * 0.06), int(h * 0.14), int(w * 0.78), min(first_card_top - 4, int(h * 0.66)))
         prof_clean = _strip_table_lines(neutral_ocr35.crop(prof_box))
         prof_txt = _ocr_crop_text(prof_clean, tmp_crop, lang="eng", psm="6")
@@ -777,7 +865,15 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
         sc = max(0.55, min(1.0, (fr - fl) / (w * 0.882))) if is_narrow else 1.0
         bl_mx0 = card.get("mark_x0")
         card_x1_px = (fr - int(16 * sc)) if is_narrow else int(w * 0.92)
-        if card.get("borderless") and bl_mx0 is not None:
+        if card.get("no_icon"):
+            qnum_x0_px, qnum_x1_px = card["qnum_x0_px"], card["qnum_x1_px"]
+            q_x0_px = card["q_x0_px"]
+            mask_lo_frac, mask_hi_frac = 0.0, 0.0
+            opt_x0_frac = card["opt_x0_px"] / float(w)
+            opt_x1_frac = 0.900
+            punct_x0_frac = opt_x0_frac
+            opt_diag_x0_frac, opt_diag_x1_frac = opt_x0_frac, 0.56
+        elif card.get("borderless") and bl_mx0 is not None:
             shifted_2025 = (not is_narrow) and bl_mx0 < int(w * 0.106)
             qnum_x0_px = max(fl + int(16 * sc), bl_mx0 - int(55 * sc))
             qnum_x1_px = bl_mx0 - (int(22 * sc) if shifted_2025 else int(18 * sc))
@@ -805,12 +901,12 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
         gap_top = card["prev_end"]
         # Scan gap between previous card end (or profile box bottom) and card_top for Section banners!
         scan_banner_top = max(int(h * 0.031), gap_top)
-        if c_idx == 0 and first_card_top > int(h * 0.35):
-            below_prof = [wy for wy in wide_ys if int(h * 0.36) < wy <= card_top - 24]
+        if c_idx == 0 and first_card_top > int(h * 0.25):
+            below_prof = [wy for wy in wide_ys if int(h * 0.26) < wy <= card_top - 24]
             if below_prof:
                 scan_banner_top = below_prof[-1]
             else:
-                scan_banner_top = max(int(h * 0.36), card_top - 75)
+                scan_banner_top = max(int(h * 0.26), card_top - 75)
 
         if card_top - scan_banner_top >= 24:
             bx0_px = (fl + 12) if is_narrow else int(w * 0.06)
@@ -942,6 +1038,29 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                     q_num = raw_qn.strip()
                 q_text = re.sub(r"^\s*Q\.\s*\d+\s*[\.:\-]?\s*", "", raw_q or "", flags=re.I).strip()
 
+        if passage and not q_text.strip():
+            # Isolate final bottom question lines directly above o[0] (separated from passage/SubQuestion No)
+            px_mnq = mn_img.load()
+            sp_q = []
+            for yy in range(max(q_top_2x, o[0] - 180), o[0] - 2):
+                if any(px_mnq[xx, yy] < 185 for xx in range(q_x0_px, card_x1_px)):
+                    if sp_q and yy - sp_q[-1][1] <= 12:
+                        sp_q[-1][1] = yy
+                    else:
+                        sp_q.append([yy, yy])
+            if sp_q:
+                ly0, ly1 = sp_q[-1]
+                sub_crop = neutral_ocr35.crop(_sbox(q_x0_px, max(q_top_2x, ly0 - 6), card_x1_px, min(o[0] - 2, ly1 + 6)))
+                sub_txt = _ocr_crop_text(sub_crop, tmp_crop, lang="pan+eng", psm="6")
+                if not sub_txt.strip() or len(re.findall(r"[A-Za-z]", sub_txt)) > len(re.findall(r"[\u0A00-\u0A7F]", sub_txt)):
+                    pan_sub = _ocr_crop_text(sub_crop, tmp_crop, lang="pan", psm="6")
+                    if len(re.findall(r"[\u0A00-\u0A7F]", pan_sub)) > len(re.findall(r"[\u0A00-\u0A7F]", sub_txt)):
+                        sub_txt = pan_sub
+                sub_txt = re.sub(r"^.*?Sub\s*Question\s*(?:No\.?)?\s*[:\-]?\s*\d*\b[\s\.:]*", "", sub_txt, flags=re.S | re.I).strip()
+                sub_txt = re.sub(r"^\s*Q\.\s*\d+\s*[\.:\-]?\s*", "", sub_txt, flags=re.I).strip()
+                if sub_txt:
+                    q_text = sub_txt
+
         text_bot_rel = max_bot35 / sy
         abs_text_bot = q_top_2x + text_bot_rel
         q_img_url = ""
@@ -959,6 +1078,10 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                     filename=f"p{pno}_c{c_idx+1}_q.png",
                     folder=cloud_folder,
                 )
+            if not q_text.strip() and (q_img_url or q_diag_box):
+                full_q_txt = _ocr_crop_text(neutral_ocr35.crop(_sbox(q_x0_px, q_top_2x, card_x1_px, q_bot_2x)), tmp_crop, lang="pan+eng", psm="6")
+                full_q_txt = re.sub(r"\s+", " ", full_q_txt).strip()
+                q_text = full_q_txt if len(re.findall(r"[\u0A00-\u0A7FA-Za-z]", full_q_txt)) >= 6 else "ਹੱਲ ਕਰੋ / Evaluate the expression given in the image."
 
         # Extract 4 Options individually (x: 13.8%..65.8%) with Figure detector + pale-color boost fallback
         opt_lang = "eng" if is_eng_q else "pan+eng"
@@ -1004,6 +1127,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             def _strip_opt(raw_s):
                 s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])*\s*[1-4][\.\-\),]+\s*", "", raw_s).strip()
                 s1 = re.sub(r"^(?:[^\w\u0A00-\u0A7F]|[XxKk¢£«_])+\s*[1-4]\s+(?=[\u0A00-\u0A7FA-Za-z])", "", s1).strip()
+                s1 = re.sub(r"\s*Note\s*:\s*For this question.*$", "", s1, flags=re.I | re.S).strip()
                 if len(re.sub(r"[_\s]+", "", s1)) >= 1:
                     s1 = re.sub(r"^_+\s*", "", s1)
                 return re.sub(r"\s+", " ", s1).strip()

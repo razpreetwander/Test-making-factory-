@@ -202,15 +202,16 @@ def patch_raw_shifts(base_raw_shifts, patch_chunks_dir, out_raw_shifts):
 
 def stage_split(chunks_dir, out_raw_shifts, exam_year="2025"):
     chunk_files = sorted(glob.glob(os.path.join(chunks_dir, "**", "*.json"), recursive=True))
-    all_pages = []
+    all_pages_map = {}
     for cf in chunk_files:
         with open(cf, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and "pages" in data:
-            all_pages.extend(data["pages"])
+            for pg in data["pages"]:
+                all_pages_map[pg["page"]] = pg
 
-    all_pages.sort(key=lambda p: p["page"])
-    print(f"📚 Loaded {len(all_pages)} pages from {len(chunk_files)} chunk file(s).")
+    all_pages = [all_pages_map[k] for k in sorted(all_pages_map.keys())]
+    print(f"📚 Loaded {len(all_pages)} unique pages from {len(chunk_files)} chunk file(s).")
 
     shifts = []
     current_shift = None
@@ -267,11 +268,27 @@ def stage_split(chunks_dir, out_raw_shifts, exam_year="2025"):
                 else:
                     current_shift["paper_2"].append(q_item)
 
-    # Deterministically normalize any shift with 150 total questions to exact 100 (Paper 1) + 50 (Paper 2)
+    # Deterministically normalize any shift with 150 total questions to exact 100 (Paper 1) + 50 (Paper 2),
+    # and split shifts missing the Qualifying Paper banner by q_num reset (Q95..100 -> Q1)
     for sh in shifts:
         combined = sh["paper_1"] + sh["paper_2"]
         if len(combined) == 150:
             sh["paper_1"], sh["paper_2"] = _apply_canonical_150_sections(combined)
+        elif len(sh["paper_1"]) >= 130 and not sh["paper_2"]:
+            p1_all = sh["paper_1"]
+            split_idx = None
+            for idx in range(max(85, len(p1_all) - 56), min(len(p1_all) - 40, 108)):
+                cur_q = p1_all[idx].get("q_num", "")
+                prev_q = p1_all[idx - 1].get("q_num", "")
+                cur_n = int(cur_q) if str(cur_q).isdigit() else None
+                prev_n = int(prev_q) if str(prev_q).isdigit() else None
+                if cur_n in (1, 2) and (prev_n is None or prev_n >= 80 or prev_q in ("1100", "2100", "1700")):
+                    split_idx = idx
+                    break
+            if split_idx is None:
+                split_idx = max(90, len(p1_all) - 50)
+            sh["paper_1"] = p1_all[:split_idx]
+            sh["paper_2"] = [dict(c, section="Qualifying Paper of Punjabi Language") for c in p1_all[split_idx:]]
 
     os.makedirs(os.path.dirname(os.path.abspath(out_raw_shifts)), exist_ok=True)
     with open(out_raw_shifts, "w", encoding="utf-8") as f:
