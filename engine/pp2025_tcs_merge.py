@@ -268,6 +268,16 @@ def stage_split(chunks_dir, out_raw_shifts, exam_year="2025"):
                 else:
                     current_shift["paper_2"].append(q_item)
 
+    # Repair compiler-misplaced trailing Paper 2 page (e.g. Shift 52 Q.49-50 appended after Shift 53 Q.50)
+    if (
+        len(shifts) >= 2
+        and len(shifts[-2]["paper_2"]) == 48
+        and len(shifts[-1]["paper_2"]) == 52
+        and [str(c.get("q_num") or "").strip() for c in shifts[-1]["paper_2"][-2:]] == ["49", "50"]
+    ):
+        shifts[-2]["paper_2"].extend(shifts[-1]["paper_2"][-2:])
+        shifts[-1]["paper_2"] = shifts[-1]["paper_2"][:-2]
+
     # Deterministically normalize any shift with 150 total questions to exact 100 (Paper 1) + 50 (Paper 2),
     # and split shifts missing the Qualifying Paper banner by q_num reset (Q95..100 -> Q1)
     for sh in shifts:

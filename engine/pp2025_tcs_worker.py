@@ -50,7 +50,7 @@ def _has_top_edge_card(mn_img):
     return False
 
 
-def _clean_page_images(img_rgb, top_edge=None):
+def _clean_page_images(img_rgb, top_edge=None, bot_frac=None):
     """
     Create watermark-cleaned RGB (for diagram crops) and min-channel grayscale (for geometry) at 2.0x.
     Preserves black, red, green text and gray section headers while removing pale pink DailyJobAlert watermark.
@@ -60,7 +60,7 @@ def _clean_page_images(img_rgb, top_edge=None):
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
     if top_edge is None:
         top_edge = _has_top_edge_card(mn)
-    bot_frac = 0.965 if top_edge else 0.945
+    bf = bot_frac if bot_frac is not None else (0.965 if top_edge else 0.945)
 
     mask = mn.point(lambda p: 255 if p > 195 else 0)
     white_bg = Image.new("RGB", (w, h), (255, 255, 255))
@@ -68,18 +68,18 @@ def _clean_page_images(img_rgb, top_edge=None):
     draw_rgb = ImageDraw.Draw(cleaned_rgb)
     if not top_edge:
         draw_rgb.rectangle((0, 0, w, int(h * 0.031)), fill=(255, 255, 255))
-    draw_rgb.rectangle((0, int(h * bot_frac), w, h), fill=(255, 255, 255))
+    draw_rgb.rectangle((0, int(h * bf), w, h), fill=(255, 255, 255))
 
     return mn, cleaned_rgb
 
 
-def _clean_ocr_image35(img_rgb35, top_edge=False):
+def _clean_ocr_image35(img_rgb35, top_edge=False, bot_frac=None):
     """Create high-res option OCR, banner binary, ink boost, and pink-erased neutral grayscale for Gurmukhi/profile OCR."""
     w, h = img_rgb35.size
     r, g, b = img_rgb35.split()
     mn = ImageChops.darker(r, ImageChops.darker(g, b))
     pink_diff = ImageChops.subtract(r, ImageChops.lighter(g, b))
-    bot_frac = 0.965 if top_edge else 0.945
+    bf = bot_frac if bot_frac is not None else (0.965 if top_edge else 0.945)
 
     # Neutral OCR (black/gray text: questions, Q.N, passages, profile boxes): strip pink watermark down to mn=145
     pink_mask_all = ImageChops.darker(
@@ -116,7 +116,7 @@ def _clean_ocr_image35(img_rgb35, top_edge=False):
         draw = ImageDraw.Draw(im)
         if not top_edge:
             draw.rectangle((0, 0, w, int(h * 0.032)), fill=255)
-        draw.rectangle((0, int(h * bot_frac), w, h), fill=255)
+        draw.rectangle((0, int(h * bf), w, h), fill=255)
 
     return cleaned_ocr, banner_bw, boost_bw, neutral_ocr
 
@@ -582,15 +582,15 @@ def _is_dark_cover(img_rgb):
     return hits >= 4
 
 
-def _detect_mark_clusters(img_rgb, x0_frac=0.082, x1_frac=0.148):
-    """Detect groups of 4 tick/cross option icons (green/red) for borderless TCS cards."""
+def _detect_mark_blobs(img_rgb, x0_frac=0.082, x1_frac=0.148, y0_frac=0.015, y1_frac=0.955):
+    """Detect green tick and red cross blobs (y0, y1, ymid, kind, b_xmin) in the left option column."""
     w, h = img_rgb.size
     w_sc, h_sc = w / 1190.0, h / 1684.0
     px = img_rgb.load()
     x0, x1 = int(w * x0_frac), int(w * x1_frac)
     max_bar_cnt = int((x1 - x0) * 0.80)
     rows = []
-    for y in range(int(h * 0.015), int(h * 0.955)):
+    for y in range(int(h * y0_frac), int(h * y1_frac)):
         g_cnt = r_cnt = 0
         g_minx = r_minx = x1
         for x in range(x0, x1):
@@ -631,10 +631,10 @@ def _detect_mark_clusters(img_rgb, x0_frac=0.082, x1_frac=0.148):
         else:
             blobs.append([y, y, [kind], r_minx, r_minx])
 
-    # Drop wrapped Line-2 blobs directly below same-color icon
+    # Drop wrapped Line-2 / Line-3 blobs directly below same-color icon
     marks = []
     min_bh = max(3, int(3 * h_sc))
-    drop_dy = int(28 * h_sc)
+    drop_dy = int(62 * h_sc)
     for b in blobs:
         if (b[1] - b[0]) < min_bh:
             continue
@@ -644,6 +644,14 @@ def _detect_mark_clusters(img_rgb, x0_frac=0.082, x1_frac=0.148):
         if marks and kind == marks[-1][3] and (ymid - marks[-1][2]) <= drop_dy and b_xmin <= marks[-1][4] - lshift:
             continue
         marks.append((b[0], b[1], ymid, kind, b_xmin))
+    return marks
+
+
+def _detect_mark_clusters(img_rgb, x0_frac=0.082, x1_frac=0.148, y1_frac=0.955):
+    """Detect groups of 4 tick/cross option icons (green/red) for borderless TCS cards."""
+    _, h = img_rgb.size
+    h_sc = h / 1684.0
+    marks = _detect_mark_blobs(img_rgb, x0_frac=x0_frac, x1_frac=x1_frac, y0_frac=0.015, y1_frac=y1_frac)
 
     clusters = []
     min_gap, max_gap = int(18 * h_sc), int(225 * h_sc)
@@ -666,11 +674,12 @@ def _detect_mark_clusters(img_rgb, x0_frac=0.082, x1_frac=0.148):
     return clusters
 
 
-def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None, bot_frac=0.945):
+def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None, bot_frac=0.945, img_rgb=None):
     """Infer [o0, o1, o2, o3, o4] option row boundaries on borderless TCS cards."""
     w, h = mn_img.size
     w_sc, h_sc = w / 1190.0, h / 1684.0
     px = mn_img.load()
+    rgb_px = img_rgb.load() if img_rgb is not None else None
     y_a = max(prev_end + 2, ys[0] - int(155 * h_sc))
     y_b = min(int(h * bot_frac), ys[3] + int(145 * h_sc))
     if x_frame is not None:
@@ -691,17 +700,33 @@ def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None, bo
             else:
                 sp_raw.append([y, y])
 
-    # Merge wrapped intra-option lines (gap <= 9*h_sc) ONLY when in the option zone and not spanning 2 option icons
+    def _span_has_color(y0_s, y1_s):
+        if rgb_px is None:
+            return False
+        cx0 = min(x_hi - 2, x_lo + int(40 * w_sc))
+        hits = 0
+        for yy in range(max(0, y0_s), min(h, y1_s + 1), 2):
+            for xx in range(cx0, x_hi, 3):
+                r, g, b = rgb_px[xx, yy]
+                if max(r - max(g, b), g - max(r, b)) > 22:
+                    hits += 1
+                    if hits >= 6:
+                        return True
+        return False
+
+    # Merge wrapped intra-option lines (gap <= 9*h_sc); never merge black Question text above ys[0] into Option 1
     tol_m = max(4, int(4 * h_sc))
     wrap_gap = int(9 * h_sc)
     sp = []
     for cur in sp_raw:
-        if sp and (cur[0] - sp[-1][1]) <= wrap_gap and sp[-1][0] >= ys[0] - int(45 * h_sc):
-            prev_has_y = any(sp[-1][0] - tol_m <= yk <= sp[-1][1] + tol_m for yk in ys)
-            cur_has_y = any(cur[0] - tol_m <= yk <= cur[1] + tol_m for yk in ys)
-            if not (prev_has_y and cur_has_y):
-                sp[-1][1] = cur[1]
-                continue
+        if sp and (cur[0] - sp[-1][1]) <= wrap_gap:
+            allow_pre_y0 = sp[-1][1] >= ys[0] - tol_m or (sp[-1][0] >= ys[0] - int(45 * h_sc) and _span_has_color(sp[-1][0], sp[-1][1]))
+            if allow_pre_y0:
+                prev_has_y = any(sp[-1][0] - tol_m <= yk <= sp[-1][1] + tol_m for yk in ys)
+                cur_has_y = any(cur[0] - tol_m <= yk <= cur[1] + tol_m for yk in ys)
+                if not (prev_has_y and cur_has_y):
+                    sp[-1][1] = cur[1]
+                    continue
         sp.append([cur[0], cur[1]])
 
     tops = []
@@ -755,14 +780,14 @@ def _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=None, x_frame=None, bo
     return o
 
 
-def _segment_question_cards(img_rgb, mn_img, top_edge=False):
+def _segment_question_cards(img_rgb, mn_img, top_edge=False, bot_frac_override=None):
     """Locate every Question Card on the page (bordered tables AND borderless light-gray cards)."""
     if _is_dark_cover(img_rgb):
         return [], []
     w, h = img_rgb.size
     w_sc, h_sc = w / 1190.0, h / 1684.0
     top_frac = 0.0 if top_edge else 0.031
-    bot_frac = 0.965 if top_edge else 0.945
+    bot_frac = bot_frac_override if bot_frac_override is not None else (0.965 if top_edge else 0.945)
     top_floor = int(h * top_frac)
 
     wide_raw = _detect_h_lines(mn_img, 0.07, 0.92, min_ratio=0.96, thresh=242, y0_frac=top_frac, y1_frac=bot_frac)
@@ -828,14 +853,15 @@ def _segment_question_cards(img_rgb, mn_img, top_edge=False):
         i += 1
 
     # Detect borderless cards whose green/red option mark clusters are not covered by bordered cards
+    mark_y1_frac = max(0.955, bot_frac)
     for x_m0, x_m1 in ((0.082, 0.124), (0.110, 0.148), (0.135, 0.172)):
-        for ys, yboxes, gidx, mark_x0 in _detect_mark_clusters(img_rgb, x0_frac=x_m0, x1_frac=x_m1):
+        for ys, yboxes, gidx, mark_x0 in _detect_mark_clusters(img_rgb, x0_frac=x_m0, x1_frac=x_m1, y1_frac=mark_y1_frac):
             if any(c["o"][0] - int(12 * h_sc) <= ys[1] and ys[2] <= c["o"][4] + int(12 * h_sc) for c in cards):
                 continue
             prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - int(12 * h_sc)]
             prev_end = (max(prior_o4) + int(205 * h_sc)) if prior_o4 else top_floor
             prev_end = min(prev_end, max(top_floor, ys[0] - int(26 * h_sc)))
-            o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0, bot_frac=bot_frac)
+            o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0, bot_frac=bot_frac, img_rgb=img_rgb)
             cands = [wy for wy in wide_ys if prev_end - int(18 * h_sc) <= wy < o[0] - int(8 * h_sc)]
             card_top = cands[-1] if cands else prev_end
             cards.append({
@@ -865,13 +891,13 @@ def _segment_question_cards(img_rgb, mn_img, top_edge=False):
             sc_nf = max(0.55, min(1.0, (fr - fl) / (w * 0.882)))
             mx_lo = (fl + int((fr - fl) * 0.055)) / float(w)
             mx_hi = (fl + int((fr - fl) * 0.112)) / float(w)
-            for ys, yboxes, gidx, mark_x0 in _detect_mark_clusters(img_rgb, x0_frac=mx_lo, x1_frac=mx_hi):
+            for ys, yboxes, gidx, mark_x0 in _detect_mark_clusters(img_rgb, x0_frac=mx_lo, x1_frac=mx_hi, y1_frac=mark_y1_frac):
                 if any(c["o"][0] - int(12 * h_sc) <= ys[1] and ys[2] <= c["o"][4] + int(12 * h_sc) for c in cards):
                     continue
                 prior_o4 = [c["o"][4] for c in cards if c["o"][4] < ys[0] - int(12 * h_sc)]
                 prev_end = (max(prior_o4) + int(205 * sc_nf * h_sc)) if prior_o4 else top_floor
                 prev_end = min(prev_end, max(top_floor, ys[0] - int(26 * h_sc)))
-                o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0, x_frame=(fl, fr), bot_frac=bot_frac)
+                o = _borderless_card_bounds(mn_img, ys, prev_end, mark_x0=mark_x0, x_frame=(fl, fr), bot_frac=bot_frac, img_rgb=img_rgb)
                 cands = [wy for wy in wide_ys if prev_end - int(18 * h_sc) <= wy < o[0] - int(8 * h_sc)]
                 card_top = cands[-1] if cands else prev_end
                 cards.append({
@@ -930,7 +956,7 @@ def _segment_question_cards(img_rgb, mn_img, top_edge=False):
                     g4 = filt_sp[si : si + 4]
                     ys4 = [(a + b) // 2 for a, b in g4]
                     if all(int(22 * h_sc) <= ys4[k + 1] - ys4[k] <= int(195 * h_sc) for k in range(3)):
-                        o = _borderless_card_bounds(mn_img, ys4, ya, mark_x0=c_lo, bot_frac=bot_frac)
+                        o = _borderless_card_bounds(mn_img, ys4, ya, mark_x0=c_lo, bot_frac=bot_frac, img_rgb=img_rgb)
                         is_2023_col = c_lo_f < 0.112
                         cards.append({
                             "card_top": ya,
@@ -967,6 +993,28 @@ def _segment_question_cards(img_rgb, mn_img, top_edge=False):
             cands = [wy for wy in wide_ys if prev_e - int(18 * h_sc) <= wy < c["o"][0] - int(8 * h_sc)]
             if cands:
                 c["card_top"] = cands[-1]
+
+    # Deduplicate overlapping / bar-chart phantom cards sharing identical card_top (e.g. p.119 Q.40 & p.1144 Q.47)
+    if len(cards) > 1:
+        def _card_rank(c_obj):
+            mx0 = c_obj.get("mark_x0")
+            bad_col = 0 if (mx0 is None or mx0 < int(w * 0.125)) else 1
+            return (1 if c_obj.get("borderless") else 0, 1 if c_obj.get("no_icon") else 0, bad_col, -c_obj["o"][0])
+
+        deduped = []
+        for c in cards:
+            merged = False
+            for j, kept in enumerate(deduped):
+                same_top = abs(c["card_top"] - kept["card_top"]) <= int(32 * h_sc)
+                ovl_y = max(c["o"][0], kept["o"][0]) <= min(c["o"][4], kept["o"][4]) - int(10 * h_sc)
+                if same_top or ovl_y:
+                    if _card_rank(c) < _card_rank(kept):
+                        deduped[j] = c
+                    merged = True
+                    break
+            if not merged:
+                deduped.append(c)
+        cards = deduped
 
     return cards, wide_ys
 
@@ -1046,34 +1094,37 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
     page = doc[pno - 1]
     pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
     img_rgb = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-    w, h = img_rgb.size
+    if _is_dark_cover(img_rgb):
+        return {"page": pno, "events": [], "cards": []}
+    ocr_zoom = 4.0 if page.rect.width < 700 else 3.5
+    pix35 = page.get_pixmap(matrix=fitz.Matrix(ocr_zoom, ocr_zoom), alpha=False)
+    img_rgb35 = Image.frombytes("RGB", [pix35.width, pix35.height], pix35.samples)
+    return _process_page_images(img_rgb, img_rgb35, pno, tmp_dir, upload_images, cloud_folder=cloud_folder)
 
+
+def _process_page_images(img_rgb, img_rgb35, pno, tmp_dir, upload_images, cloud_folder="ace_exams_v2/pp2025_part2", bot_frac_override=None, scan_events=True):
+    w, h = img_rgb.size
     if _is_dark_cover(img_rgb):
         return {"page": pno, "events": [], "cards": []}
 
     r0, g0, b0 = img_rgb.split()
     mn_raw = ImageChops.darker(r0, ImageChops.darker(g0, b0))
     top_edge = _has_top_edge_card(mn_raw)
-    bot_frac = 0.965 if top_edge else 0.945
+    bot_frac = bot_frac_override if bot_frac_override is not None else (0.965 if top_edge else 0.945)
     top_frac = 0.0 if top_edge else 0.031
 
-    mn_img, cleaned_rgb = _clean_page_images(img_rgb, top_edge=top_edge)
-    cards, wide_ys = _segment_question_cards(img_rgb, mn_img, top_edge=top_edge)
+    mn_img, cleaned_rgb = _clean_page_images(img_rgb, top_edge=top_edge, bot_frac=bot_frac_override)
+    cards, wide_ys = _segment_question_cards(img_rgb, mn_img, top_edge=top_edge, bot_frac_override=bot_frac_override)
     if cards and not top_edge and cards[0]["o"][0] < int(h * 0.115) and cards[0]["card_top"] <= int(h * 0.040):
-        # Fallback if a top-edge card lacked top border pixels
         top_edge = True
-        bot_frac = 0.965
+        bot_frac = bot_frac_override if bot_frac_override is not None else 0.965
         top_frac = 0.0
-        mn_img, cleaned_rgb = _clean_page_images(img_rgb, top_edge=True)
-        cards, wide_ys = _segment_question_cards(img_rgb, mn_img, top_edge=True)
+        mn_img, cleaned_rgb = _clean_page_images(img_rgb, top_edge=True, bot_frac=bot_frac_override)
+        cards, wide_ys = _segment_question_cards(img_rgb, mn_img, top_edge=True, bot_frac_override=bot_frac_override)
 
-    # Render high-res grayscale for crisp Gurmukhi + English OCR (4.0x on narrower 595pt pages, 3.5x on 793pt pages)
-    ocr_zoom = 4.0 if page.rect.width < 700 else 3.5
-    pix35 = page.get_pixmap(matrix=fitz.Matrix(ocr_zoom, ocr_zoom), alpha=False)
-    img_rgb35 = Image.frombytes("RGB", [pix35.width, pix35.height], pix35.samples)
     w35, h35 = img_rgb35.size
     sx, sy = w35 / float(w), h35 / float(h)
-    cleaned_ocr35, banner_bw35, boost_bw35, neutral_ocr35 = _clean_ocr_image35(img_rgb35, top_edge=top_edge)
+    cleaned_ocr35, banner_bw35, boost_bw35, neutral_ocr35 = _clean_ocr_image35(img_rgb35, top_edge=top_edge, bot_frac=bot_frac_override)
 
     def _sbox(x0, y0, x1, y1):
         ax0 = max(0, min(w35 - 2, int(round(x0 * sx))))
@@ -1088,7 +1139,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
 
     # Check top profile box if page has Exam Date / Exam Shift (always above first card when first card starts low)
     first_card_top = cards[0]["card_top"] if cards else int(h * 0.90)
-    if first_card_top > int(h * 0.25):
+    if scan_events and first_card_top > int(h * 0.25):
         prof_box = _sbox(int(w * 0.06), int(h * 0.09), int(w * 0.78), min(first_card_top - 4, int(h * 0.66)))
         prof_clean = _strip_table_lines(neutral_ocr35.crop(prof_box))
         prof_txt = _ocr_crop_text(prof_clean, tmp_crop, lang="eng", psm="6")
@@ -1151,13 +1202,13 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
         elif card.get("borderless") and bl_mx0 is not None:
             is_shifted_left = (not is_narrow) and bl_mx0 < int(w * 0.11)
             if is_shifted_left:
-                # 2023 compact left column: Q.N at 0.037..0.068, q_text at 0.076+, icon at 0.087..0.110, 1. at 0.110..0.121, opt text at 0.125+
+                # 2023 compact left column: Q.N at 0.037..0.068, q_text at 0.076+, icon at 0.087..0.110, 1. at 0.110..0.121, wrapped Line 2 at 0.076+
                 qnum_x0_px = int(w * 0.030)
                 qnum_x1_px = min(bl_mx0 - int(14 * sc), int(w * 0.073))
                 q_x0_px = min(bl_mx0 - int(16 * sc), int(w * 0.073))
-                mask_lo_frac = max(fl + int(8 * sc), bl_mx0 - int(4 * sc)) / float(w)
+                mask_lo_frac = max(fl + int(8 * sc), bl_mx0 - int(5 * sc)) / float(w)
                 mask_hi_frac = max(0.1248, (bl_mx0 + int(44 * sc)) / float(w))
-                opt_x0_frac = mask_hi_frac
+                opt_x0_frac = max(fl + int(8 * sc), min(int(w * 0.074), bl_mx0 - int(20 * sc))) / float(w)
             else:
                 qnum_x0_px = max(fl + int(12 * sc), bl_mx0 - int(58 * sc))
                 qnum_x1_px = bl_mx0 - int(17 * sc)
@@ -1192,7 +1243,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
             else:
                 scan_banner_top = max(int(h * 0.26), card_top - int(75 * h_sc))
 
-        if card_top - scan_banner_top >= int(24 * h_sc):
+        if scan_events and card_top - scan_banner_top >= int(24 * h_sc):
             bx0_px = (fl + int(12 * w_sc)) if is_narrow else int(w * 0.06)
             bx1_px = (fr - int(12 * w_sc)) if is_narrow else int(w * 0.84)
             banner_crop = banner_bw35.crop(_sbox(bx0_px, scan_banner_top + 2, bx1_px, card_top - 2))
@@ -1351,9 +1402,10 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 if len(re.findall(r"[\u0A00-\u0A7F]", pan_q)) >= max(4, gurmukhi + 3):
                     q_text, max_bot35 = pan_q, pan_bot
 
-        # Split borderless Comprehension + SubQuestion No blocks when inner horizontal borders are absent
+        # Split Comprehension + SubQuestion No blocks when inner horizontal borders are absent or garbled
+        is_tall_comp = (o[0] - q_top_2x) >= int(220 * h_sc)
         if not passage and (re.search(r"Sub\s*Question", q_text, re.I) or re.search(r"^\s*Comprehension\s*[:\.]", q_text, re.I)):
-            m_sq = re.search(r"(.*?)\bSub\s*Question\s*(?:No\.?)?\s*[:\-]?\s*([0-9]+)?\b[\s\.:]*(.*)", q_text, re.S | re.I)
+            m_sq = re.search(r"(.*?)\bSub\s*Question\s*(?:No\.?)?\s*[:\-]?\s*([0-9]+)?\b[^\n]*[\s\.:]*(.*)", q_text, re.S | re.I)
             if m_sq:
                 raw_p, raw_qn, raw_q = m_sq.group(1), m_sq.group(2), m_sq.group(3)
                 passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", raw_p or "", flags=re.I).strip()
@@ -1361,27 +1413,70 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                     q_num = raw_qn.strip()
                 q_text = re.sub(r"^\s*Q\.\s*[0-9]+\s*[\.:\-]?\s*", "", raw_q or "", flags=re.I).strip()
 
-        if passage and not q_text.strip():
-            # Isolate final bottom question lines directly above o[0] (separated from passage/SubQuestion No)
+        def _clean_subq_txt(raw_s):
+            lines = [ln.strip() for ln in raw_s.splitlines() if ln.strip()]
+            kept = []
+            for ln in lines:
+                if re.match(r"^(?:[^\w\u0A00-\u0A7F]|\d)*Sub\s*Question\b", ln, re.I):
+                    continue
+                if re.match(r"^[^\u0A05-\u0A5CA-Za-z]*50{2,}", ln):
+                    continue
+                ln = re.sub(r"^[^\n]*?\bSub\s*Question\s*(?:No\.?)?\s*[:\-]?\s*[0-9]*\b[^\n]*", "", ln, flags=re.I).strip()
+                ln = re.sub(r"^\s*Q\.\s*[0-9]+\s*[\.:\-]?\s*", "", ln, flags=re.I).strip()
+                if ln:
+                    kept.append(ln)
+            return " ".join(kept).strip()
+
+        is_garbled_subq = bool(re.search(r"^\s*50{2,}|\bSub\s*Question", q_text, re.I)) and len(re.findall(r"[\u0A05-\u0A5C]", q_text)) < 3 and len(re.findall(r"[A-Za-z]{4,}", q_text)) < 2
+        if (passage or is_tall_comp) and (not q_text.strip() or is_garbled_subq):
+            # Isolate final question line(s) directly above o[0], keeping thin ~13px SubQuestion header separate
+            gap_thr = max(4, int(5 * h_sc))
             sp_q = []
             for yy in range(max(q_top_2x, o[0] - int(180 * h_sc)), o[0] - 2):
                 if any(mn_px[xx, yy] < 185 for xx in range(q_x0_px, card_x1_px)):
-                    if sp_q and yy - sp_q[-1][1] <= 12:
+                    if sp_q and yy - sp_q[-1][1] <= gap_thr:
                         sp_q[-1][1] = yy
                     else:
                         sp_q.append([yy, yy])
+
+            cand_boxes = []
             if sp_q:
                 ly0, ly1 = sp_q[-1]
-                sub_crop = neutral_ocr35.crop(_sbox(q_x0_px, max(q_top_2x, ly0 - 6), card_x1_px, min(o[0] - 2, ly1 + 6)))
-                sub_txt = _ocr_crop_text(sub_crop, tmp_crop, lang="pan+eng", psm="6")
-                if not sub_txt.strip() or len(re.findall(r"[A-Za-z]", sub_txt)) > len(re.findall(r"[\u0A00-\u0A7F]", sub_txt)):
-                    pan_sub = _ocr_crop_text(sub_crop, tmp_crop, lang="pan", psm="6")
-                    if len(re.findall(r"[\u0A00-\u0A7F]", pan_sub)) > len(re.findall(r"[\u0A00-\u0A7F]", sub_txt)):
-                        sub_txt = pan_sub
-                sub_txt = re.sub(r"^.*?Sub\s*Question\s*(?:No\.?)?\s*[:\-]?\s*[0-9]*\b[\s\.:]*", "", sub_txt, flags=re.S | re.I).strip()
-                sub_txt = re.sub(r"^\s*Q\.\s*[0-9]+\s*[\.:\-]?\s*", "", sub_txt, flags=re.I).strip()
-                if sub_txt:
-                    q_text = sub_txt
+                for idx_s in range(len(sp_q) - 2, -1, -1):
+                    py0, py1 = sp_q[idx_s]
+                    if ly0 - py1 <= int(14 * h_sc) and (py1 - py0) >= int(18 * h_sc):
+                        ly0 = py0
+                    else:
+                        break
+                cand_boxes.append(_sbox(q_x0_px, max(q_top_2x, ly0 - 6), card_x1_px, min(o[0] - 2, ly1 + 6)))
+            cand_boxes.append(_sbox(q_x0_px, max(q_top_2x, o[0] - int(110 * h_sc)), card_x1_px, o[0] - 2))
+
+            recovered = ""
+            raw_gray35 = img_rgb35.convert("L")
+            for c_box in cand_boxes:
+                c_neut = neutral_ocr35.crop(c_box)
+                c_boost = boost_bw35.crop(c_box)
+                c_raw = raw_gray35.crop(c_box)
+                for im_try, lang_try, psm_try in (
+                    (c_neut, "pan+eng", "6"),
+                    (c_neut, "pan+eng", "7"),
+                    (c_neut, "pan", "7"),
+                    (_tight_crop(c_neut), "pan+eng", "13"),
+                    (_tight_crop(c_boost), "pan+eng", "13"),
+                    (_tight_crop(c_boost), "pan", "13"),
+                    (c_raw, "pan+eng", "6"),
+                ):
+                    raw_try = _ocr_crop_text(im_try, tmp_crop, lang=lang_try, psm=psm_try)
+                    cleaned_try = _clean_subq_txt(raw_try)
+                    if cleaned_try and not (re.search(r"^\s*50{2,}", cleaned_try) and len(re.findall(r"[\u0A05-\u0A5C]", cleaned_try)) < 3):
+                        recovered = cleaned_try
+                        break
+                if recovered:
+                    break
+            if recovered:
+                if is_tall_comp and not passage and q_text.strip() and not is_garbled_subq:
+                    passage = re.sub(r"^Comprehension\s*[:\.]?\s*", "", q_text, flags=re.I).strip()
+                q_text = recovered
 
         # Re-read is_eng_q after repairs
         latin = len(re.findall(r"[A-Za-z]", q_text))
@@ -1455,8 +1550,8 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
                 mask_hi = mask_hi_frac
                 mx0 = max(0, int(round(w * mask_lo * sx)) - bx0)
                 mx1 = min(im_crop.size[0], int(round(w * mask_hi * sx)) - bx0)
-                my0 = max(0, int(round((iy0 - int(4 * h_sc)) * sy)) - by0)
-                my1 = min(im_crop.size[1], int(round((iy1 + int(4 * h_sc)) * sy)) - by0)
+                my0 = max(0, int(round((iy0 - int(3 * h_sc)) * sy)) - by0)
+                my1 = min(im_crop.size[1], int(round((iy1 + int(2 * h_sc)) * sy)) - by0)
                 if mx1 > mx0 and my1 > my0:
                     out_im = im_crop.copy()
                     ImageDraw.Draw(out_im).rectangle((mx0, my0, mx1, my1), fill=255)
@@ -1492,21 +1587,29 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
 
             o_txt_clean = _strip_opt(o_txt)
 
-            # Retry pale red/green option text using boost_bw35 and tight-crop --psm 13
+            # Retry pale red/green or short numeric/wrapped option text using boost_bw35 and tight-crop PSM fallbacks
             if not re.search(r"[\u0A00-\u0A7F0-9A-Za-z?!,;:\-\u0964]", o_txt_clean):
                 b_raw_crop = _mask_mark(boost_bw35.crop(o_box35))
                 if opt_x1 > 0.55 and not is_narrow:
                     b_raw_crop = _strip_opt_qid_artifacts(b_raw_crop)
-                b_candidates = [
-                    _ocr_crop_text(b_raw_crop, tmp_crop, lang=opt_lang, psm=psm_mode),
-                    _ocr_crop_text(_tight_crop(b_raw_crop), tmp_crop, lang=opt_lang, psm="13"),
-                    _ocr_crop_text(_tight_crop(o_crop), tmp_crop, lang=opt_lang, psm="13"),
+                b_tight = _tight_crop(b_raw_crop)
+                o_tight = _tight_crop(o_crop)
+                retry_specs = [
+                    (b_raw_crop, opt_lang, psm_mode),
+                    (b_tight, opt_lang, "13"),
+                    (o_tight, opt_lang, "13"),
+                    (b_tight, opt_lang, "7"),
+                    (b_tight, opt_lang, "8"),
                 ]
-                for cand_txt in b_candidates:
+                if opt_lang != "eng":
+                    retry_specs.extend([(b_tight, "pan", "7"), (b_tight, "pan", "8")])
+                retry_specs.extend([(b_tight, "eng", "8"), (b_tight, "eng", "10")])
+                for crop_try, lang_try, psm_try in retry_specs:
+                    cand_txt = _ocr_crop_text(crop_try, tmp_crop, lang=lang_try, psm=psm_try)
                     if not cand_txt.strip():
                         continue
-                    if opt_lang != "eng" and len(re.findall(r"[A-Za-z]", cand_txt)) > max(8, len(re.findall(r"[\u0A00-\u0A7F]", cand_txt)) * 2):
-                        cand_txt = _ocr_crop_text(o_crop, tmp_crop, lang="eng", psm="13")
+                    if opt_lang != "eng" and lang_try != "eng" and len(re.findall(r"[A-Za-z]", cand_txt)) > max(8, len(re.findall(r"[\u0A00-\u0A7F]", cand_txt)) * 2):
+                        cand_txt = _ocr_crop_text(crop_try, tmp_crop, lang="eng", psm="13")
                     c_clean = _strip_opt(cand_txt)
                     if re.search(r"[\u0A00-\u0A7F0-9A-Za-z?!,;:\-\u0964]", c_clean):
                         o_txt_clean = c_clean
@@ -1539,15 +1642,18 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
 
             o_txt = o_txt_clean
             punct_x0 = punct_x0_frac
-            # If option number k+1 leaked without dot (e.g. '1:', '3 ?', '1 ਸਾਈਕਲ', '4_ਨਾਕਾਫ਼ੀ'), re-OCR past label column
+            # If option number k+1 leaked without dot (e.g. '1:', '3 ?', '1 ਸਾਈਕਲ', '4_ਨਾਕਾਫ਼ੀ'), re-OCR past label column; never wipe valid literal str(k+1)
             if re.match(rf"^{k+1}(?:\s+|_|$|[:\?!\-;,\.](?!\d))", o_txt):
-                nn_crop = cleaned_ocr35.crop(_sbox(int(w * punct_x0), oy0, int(w * opt_x1), oy1))
+                nn_box = _sbox(int(w * punct_x0), oy0, int(w * opt_x1), oy1)
+                nn_crop = cleaned_ocr35.crop(nn_box)
                 nn_txt = _ocr_crop_text(nn_crop, tmp_crop, lang=opt_lang, psm=psm_mode)
                 if not nn_txt.strip():
                     nn_txt = _ocr_crop_text(_tight_crop(nn_crop), tmp_crop, lang="eng", psm="10")
+                if not nn_txt.strip():
+                    nn_txt = _ocr_crop_text(_tight_crop(boost_bw35.crop(nn_box)), tmp_crop, lang="eng", psm="10")
                 if nn_txt.strip():
                     o_txt = re.sub(r"\s+", " ", nn_txt).strip()
-                elif len(o_txt) <= 3:
+                elif len(o_txt) <= 3 and o_txt.strip() != str(k + 1):
                     o_txt = ""
 
             if not o_txt or (is_punct_q and (o_txt in ("1", "l", "|", "।") or len(o_txt) <= 2)):
@@ -1584,7 +1690,7 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
     # Scan trailing area below last card for next Section banner (e.g. Mental Ability banner at bottom of page!)
     tail_top = (cards[-1]["o"][4] + int((200 if cards[-1].get("borderless") else 205) * h_sc)) if cards else int(h * top_frac)
     tail_bot = int(h * bot_frac)
-    if tail_bot - tail_top >= int(24 * h_sc):
+    if scan_events and tail_bot - tail_top >= int(24 * h_sc):
         tail_crop = banner_bw35.crop(_sbox(int(w * 0.06), tail_top, int(w * 0.84), tail_bot))
         t_txt = _ocr_crop_text(tail_crop, tmp_crop, lang="eng", psm="6")
         for bln in t_txt.splitlines():
@@ -1600,12 +1706,91 @@ def _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exa
     return {"page": pno, "events": events, "cards": out_cards}
 
 
+def _wipe_centered_red_footer(im, y_start):
+    """Remove centered red 'Join Telegram' footer text near page seam without disturbing black option text."""
+    w_i, h_i = im.size
+    px = im.load()
+    x0, x1 = int(w_i * 0.32), int(w_i * 0.68)
+    for y in range(max(0, y_start), h_i):
+        for x in range(x0, x1):
+            r, g, b = px[x, y]
+            if r > 135 and g < 110 and b < 110 and (r - max(g, b)) > 55:
+                px[x, y] = (255, 255, 255)
+
+
+def _try_process_split_pair(doc, pno, tmp_dir, upload_images, cloud_folder="ace_exams_v2/pp2025_part2"):
+    """Stitch consecutive pages when a single question card's 4 options split across the page break."""
+    if pno < 1 or pno >= len(doc):
+        return None
+    page_a, page_b = doc[pno - 1], doc[pno]
+
+    def _render_rgb(pg, zoom):
+        pix = pg.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        return Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+
+    img_a = _render_rgb(page_a, 2.0)
+    img_b = _render_rgb(page_b, 2.0)
+    if _is_dark_cover(img_a) or _is_dark_cover(img_b):
+        return None
+    if img_b.size[0] != img_a.size[0]:
+        img_b = img_b.resize((img_a.size[0], int(round(img_b.size[1] * img_a.size[0] / img_b.size[0]))), Image.BICUBIC)
+
+    bot_blobs = _detect_mark_blobs(img_a, x0_frac=0.055, x1_frac=0.148, y0_frac=0.72, y1_frac=0.985)
+    top_blobs = _detect_mark_blobs(img_b, x0_frac=0.055, x1_frac=0.148, y0_frac=0.004, y1_frac=0.25)
+    if not (1 <= len(bot_blobs) <= 3 and 1 <= len(top_blobs) <= 3 and len(bot_blobs) + len(top_blobs) >= 4):
+        return None
+    if sum(1 for m in bot_blobs + top_blobs if m[3] == "G") < 1:
+        return None
+
+    _, h_b = img_b.size
+    mn_b, _ = _clean_page_images(img_b, top_edge=True, bot_frac=0.45)
+    wy_b = _detect_h_lines(mn_b, 0.12, 0.92, min_ratio=0.80, thresh=235, y0_frac=0.02, y1_frac=0.45)
+    min_cut_b = top_blobs[-1][1] + int(12 * h_b / 1684.0)
+    next_wy = next((wy for wy in wy_b if wy >= min_cut_b), None)
+    cut_a_frac = 0.991
+    cut_b_frac = min(0.32, (next_wy + 8) / float(h_b)) if next_wy else 0.28
+    cut_b_frac = max(cut_b_frac, (top_blobs[-1][1] + int(32 * h_b / 1684.0)) / float(h_b))
+
+    def _stitch(im_a, im_b):
+        if im_b.size[0] != im_a.size[0]:
+            im_b = im_b.resize((im_a.size[0], int(round(im_b.size[1] * im_a.size[0] / im_b.size[0]))), Image.BICUBIC)
+        w_i, h_ia = im_a.size
+        _, h_ib = im_b.size
+        ca = int(round(h_ia * cut_a_frac))
+        cb = min(h_ib, int(round(h_ib * cut_b_frac)))
+        top_part = im_a.crop((0, 0, w_i, ca))
+        _wipe_centered_red_footer(top_part, int(round(h_ia * 0.980)))
+        canvas = Image.new("RGB", (w_i, ca + cb), (255, 255, 255))
+        canvas.paste(top_part, (0, 0))
+        canvas.paste(im_b.crop((0, 0, w_i, cb)), (0, ca))
+        return canvas
+
+    stitched = _stitch(img_a, img_b)
+    ocr_zoom = 4.0 if page_a.rect.width < 700 else 3.5
+    stitched35 = _stitch(_render_rgb(page_a, ocr_zoom), _render_rgb(page_b, ocr_zoom))
+
+    return _process_page_images(
+        stitched,
+        stitched35,
+        pno,
+        tmp_dir,
+        upload_images,
+        cloud_folder=cloud_folder,
+        bot_frac_override=0.996,
+        scan_events=False,
+    )
+
+
 def _worker_page_range(args_tuple):
     pdf_path, page_nums, tmp_dir, upload_images, cloud_folder = args_tuple
     doc = fitz.open(pdf_path)
     results = []
     for pno in page_nums:
         res = _process_single_page(doc, pno, tmp_dir, upload_images, cloud_folder=cloud_folder)
+        if not res["cards"]:
+            split_res = _try_process_split_pair(doc, pno, tmp_dir, upload_images, cloud_folder=cloud_folder)
+            if split_res and split_res.get("cards"):
+                res["cards"] = split_res["cards"]
         results.append(res)
         if pno % 20 == 0:
             print(f"[Worker] Page {pno}: cards={len(res['cards'])}, events={len(res['events'])}", flush=True)
